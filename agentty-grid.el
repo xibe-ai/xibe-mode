@@ -371,15 +371,38 @@ yanks a scrolled-up user back to the bottom."
         (set-marker (nth 2 v) nil)
         (set-marker (nth 3 v) nil)))))
 
+(defcustom agentty-grid-max-deferred-chunks 2000
+  "Cap on chunks deferred during a scroll gesture before forcing a flush.
+A flush mid-gesture is safe (the view-fixup is hands-off while latched);
+the cap only bounds memory if the app floods output while the user parks
+on the wheel."
+  :type 'integer :group 'agentty-grid)
+
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (setq agentty-grid--pending nil)
-      (let ((chunks (nreverse agentty-grid--queued)))
-        (setq agentty-grid--queued nil)
-        (condition-case err
-            (agentty-grid--apply-chunks chunks)
-          (error (message "agentty-grid replay: %S" err)))))))
+      (cond
+       ;; GESTURE IN FLIGHT: do zero buffer work.  Replay + redisplay on
+       ;; the 16ms clock is exactly the load the wheel and the pixel-scroll
+       ;; animation timers contend with — the "scrolls but laggy and late"
+       ;; feel.  The user is looking at frozen history; the live region is
+       ;; off-screen below.  Keep accumulating (cheap list pushes in the
+       ;; filter) and re-check shortly; flush the whole backlog in ONE
+       ;; batch the moment the gesture goes quiet.
+       ((and (or (agentty-grid--latched-p)
+                 (cl-some (lambda (w) (not (zerop (window-vscroll w))))
+                          (get-buffer-window-list (current-buffer) nil t)))
+             (< (length agentty-grid--queued)
+                agentty-grid-max-deferred-chunks))
+        (setq agentty-grid--pending
+              (run-with-timer 0.2 nil #'agentty-grid--flush buf)))
+       (t
+        (let ((chunks (nreverse agentty-grid--queued)))
+          (setq agentty-grid--queued nil)
+          (condition-case err
+              (agentty-grid--apply-chunks chunks)
+            (error (message "agentty-grid replay: %S" err)))))))))
 
 (defun agentty-grid--tail-start (win)
   "Buffer position a tail-following WIN should start at."
