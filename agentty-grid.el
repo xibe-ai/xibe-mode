@@ -129,15 +129,25 @@
   "Marker at the first character of the SCREEN region (after scrollback).")
 
 (defun agentty-grid--apply-spans (base spans)
-  "Apply flat SPANS [beg end fg bg attrs ...] at BASE."
+  "Apply flat SPANS [beg end fg bg attrs ...] at BASE.
+
+Only writes a span whose face is not already in place.  Setting a text
+property is a BUFFER MODIFICATION: it invalidates the glyph matrix for that
+range and makes redisplay repaint it.  Re-stating every span of a row on
+every frame therefore repainted ~3x more text than actually changed, which
+is what blinked.  `put-text-property' (a plain set) is also cheaper than
+`add-face-text-property', which reads, merges and writes."
   (let ((i 0) (n (length spans)))
     (while (< i n)
-      (add-face-text-property
-       (+ base (aref spans i)) (+ base (aref spans (1+ i)))
-       (agentty-grid--face (aref spans (+ i 2))
-                           (aref spans (+ i 3))
-                           (aref spans (+ i 4)))
-       nil)
+      (let* ((b (+ base (aref spans i)))
+             (e (+ base (aref spans (1+ i))))
+             (face (agentty-grid--face (aref spans (+ i 2))
+                                       (aref spans (+ i 3))
+                                       (aref spans (+ i 4)))))
+        ;; Skip when the whole span already carries exactly this face.
+        (unless (and (eq (get-text-property b 'face) face)
+                     (eq (next-single-property-change b 'face nil e) e))
+          (put-text-property b e 'face face)))
       (setq i (+ i 5)))))
 
 (defun agentty-grid--repaint ()
