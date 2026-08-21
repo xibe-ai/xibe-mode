@@ -333,34 +333,41 @@ yanks a scrolled-up user back to the bottom."
                                (copy-marker (window-point w))))
                        (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
-      (dolist (ops chunks)
-        (agentty-grid--replay ops)))
+      ;; save-excursion: replay must NEVER move buffer point.  Point is the
+      ;; selected window's scroll target; if patches leave it in the live
+      ;; region, redisplay drags the view there.  With point untouched, a
+      ;; user browsing history needs no fixup at all — their point is where
+      ;; they left it and the view has no reason to move.
+      (save-excursion
+        (dolist (ops chunks)
+          (agentty-grid--replay ops))))
     (dolist (v views)
       (pcase-let ((`(,win ,tail ,start ,pt) v))
         (when (window-live-p win)
           (cond
            ;; A wheel/scroll gesture is in flight (latch) or the window is
-           ;; mid pixel-scroll (partial-line vscroll): do NOT move the view.
-           ;; Park window-point AT WINDOW-START — always inside the view the
-           ;; gesture just produced.  (Parking it at the pre-replay position
-           ;; blocked downward scrolling: once start moved below that stale
-           ;; point, redisplay's keep-point-visible rule scrolled the window
-           ;; back up every batch — wheel-up worked, wheel-down "refused".)
+           ;; mid pixel-scroll (partial-line vscroll): touch NOTHING.  Even
+           ;; set-window-point forces a window-state recompute that resets
+           ;; vscroll — cancelling pixel-scroll-precision's animation a few
+           ;; pixels in ("scrolls a little then stops").  Replay preserves
+           ;; point via save-excursion, so there is nothing to correct.
            ((or (agentty-grid--latched-p)
                 (not (zerop (window-vscroll win))))
-            (set-window-point win (window-start win)))
+            nil)
            (tail
             (set-window-point win (point-max))
             (let ((want (agentty-grid--tail-start win)))
               (unless (eq (window-start win) want)
                 (set-window-start win want t))))
            (t
-            ;; Scrolled up into history: restore the exact view.  Markers
-            ;; survive edits; history above home never changes, so the same
-            ;; start pins the same text.  set-window-point keeps point (and
-            ;; thus the selected window's scroll target) inside the view.
-            (set-window-start win (marker-position start) t)
-            (set-window-point win (marker-position pt)))))
+            ;; Scrolled up into history, no gesture in flight.  With point
+            ;; preserved by save-excursion the view normally cannot drift;
+            ;; restore ONLY if it did (defensive) — an unconditional
+            ;; set-window-start would reset vscroll and fight the tail end
+            ;; of a pixel-scroll animation.
+            (unless (eq (window-start win) (marker-position start))
+              (set-window-start win (marker-position start) t)
+              (set-window-point win (marker-position pt))))))
         (set-marker (nth 2 v) nil)
         (set-marker (nth 3 v) nil)))))
 
