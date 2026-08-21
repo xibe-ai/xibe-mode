@@ -66,8 +66,28 @@ work for no visible benefit."
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
 (defvar-local agentty-grid--queued nil
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
-(defvar-local agentty-grid--scroll-latch 0
-  "`float-time' of the most recent user scroll command in this buffer.")
+(defvar agentty-grid--scroll-latch 0
+  "`float-time' of the most recent user scroll anywhere in Emacs.
+GLOBAL, not buffer-local: wheel scrolling follows the MOUSE
+(`mouse-wheel-follow-mouse'), so the scrolled window is routinely NOT
+the selected one — a buffer-local hook in the panel's buffer never
+fires when the user wheels over the panel while editing elsewhere,
+which left the latch unset and the tail-follow fighting (and beating)
+the wheel.  A global stamp costs nothing and is always right.")
+
+(defun agentty-grid--note-scroll ()
+  "Record user scrolls (GLOBAL `pre-command-hook').
+Matches any command named *scroll* (mwheel-scroll,
+pixel-scroll-precision, scroll-bar-toolkit-scroll, scroll-up-command,
+…) and, belt-and-braces, any wheel/touch input event regardless of
+what command it dispatched to."
+  (when (or (and (symbolp this-command) this-command
+                 (string-match-p "scroll" (symbol-name this-command)))
+            (and (consp last-input-event)
+                 (memq (event-basic-type last-input-event)
+                       '(wheel-up wheel-down wheel-left wheel-right
+                         mouse-4 mouse-5 touch-end touch-update))))
+    (setq agentty-grid--scroll-latch (float-time))))
 (defvar-local agentty-grid--stat-chunks 0 "PTY chunks received.")
 (defvar-local agentty-grid--stat-ops 0 "Ops decoded.")
 (defvar-local agentty-grid--stat-last 0 "float-time of last PTY chunk.")
@@ -91,12 +111,6 @@ Wheel scrolling — especially `pixel-scroll-precision-mode' — animates a few
 pixels per notch over ~100ms; the 16ms tail-follow would re-snap the view to
 the bottom mid-gesture and the wheel would appear dead.  The latch lets the
 gesture win; follow resumes once the user has been still.")
-
-(defun agentty-grid--note-scroll ()
-  "Record user scroll commands (`pre-command-hook', buffer-local)."
-  (when (and (symbolp this-command) this-command
-             (string-match-p "scroll" (symbol-name this-command)))
-    (setq agentty-grid--scroll-latch (float-time))))
 
 (defun agentty-grid--latched-p ()
   "Non-nil while a user scroll gesture should own the view."
@@ -542,9 +556,11 @@ on the wheel."
               fast-but-imprecise-scrolling t
               redisplay-skip-fontification-on-input t)
   (buffer-disable-undo)
-  ;; Wheel gestures must beat the tail-follow: record scroll commands so the
-  ;; replay's view-fixup yields during a gesture (see --latched-p).
-  (add-hook 'pre-command-hook #'agentty-grid--note-scroll nil t)
+  ;; Wheel gestures must beat the tail-follow.  GLOBAL hook: wheel events
+  ;; follow the mouse, so they fire with an arbitrary buffer selected — a
+  ;; buffer-local hook misses exactly the common case (wheeling over the
+  ;; panel while editing in another window).
+  (add-hook 'pre-command-hook #'agentty-grid--note-scroll)
   (setq-local vertical-scroll-bar 'right)
   (agentty-grid--apply-scroll-bars)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
