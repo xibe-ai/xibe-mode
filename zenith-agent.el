@@ -28,6 +28,21 @@ path or a program name to override."
 (defcustom zenith-agentty-args nil
   "Extra CLI args passed to agentty (e.g. '(\"-m\" \"...\"))."
   :type '(repeat string) :group 'zenith)
+
+(defcustom zenith-agentty-sandbox "off"
+  "Value for agentty's --sandbox flag (\"off\" | \"on\" | \"auto\").
+nil omits the flag (agentty's own default)."
+  :type '(choice (const "off") (const "on") (const "auto") (const nil))
+  :group 'zenith)
+
+(defcustom zenith-agentty-boundary "/"
+  "Value for agentty's -w/--workspace filesystem ACCESS BOUNDARY.
+This is NOT the working directory -- agentty is launched FROM the Emacs
+workspace (that becomes its cwd); -w only bounds how far its file tools may
+reach.  \"/\" opens the whole filesystem (the gate off).  Set to nil to omit
+the flag and let agentty scope the boundary to its cwd instead."
+  :type '(choice (const :tag "Whole filesystem" "/") directory (const nil))
+  :group 'zenith)
 (defcustom zenith-follow-along t
   "When non-nil, open files the agent touches (its OSC 5379 hint)."
   :type 'boolean :group 'zenith)
@@ -116,15 +131,22 @@ binary.  Signals if the user declines and nothing is on PATH."
   (let ((buf (get-buffer zenith-agent-buffer-name)))
     (if (and buf (get-buffer-process buf))
         buf
+      ;; agentty's CWD is the Emacs workspace (where you opened it) -- that's
+      ;; its working context.  The -w flag is a SEPARATE thing: the filesystem
+      ;; access BOUNDARY, which we open to "/" by default (gate off).  Sandbox
+      ;; is off by default too.  Both are defcustoms; nil omits the flag.
       (let* ((root (zenith-workspace-ensure))
-             (default-directory root)
+             (default-directory root)          ; <- becomes agentty's cwd
              (program (zenith-agent--program))
+             (flags (append
+                     (when zenith-agentty-sandbox
+                       (list "--sandbox" zenith-agentty-sandbox))
+                     (when zenith-agentty-boundary
+                       (list "-w" zenith-agentty-boundary))
+                     zenith-agentty-args))
              (cmd (string-join
                    (cons (shell-quote-argument program)
-                         (append (list "-w" (shell-quote-argument
-                                             (directory-file-name root)))
-                                 (mapcar #'shell-quote-argument
-                                         zenith-agentty-args)))
+                         (mapcar #'shell-quote-argument flags))
                    " ")))
         (setq buf (get-buffer-create zenith-agent-buffer-name))
         (with-current-buffer buf
