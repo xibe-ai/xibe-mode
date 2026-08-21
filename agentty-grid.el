@@ -45,7 +45,10 @@ one repaint is the main smoothness win."
 (defvar-local agentty-grid--rows 0 "Screen height in rows.")
 (defvar-local agentty-grid--text nil "Vector of row strings (the screen).")
 (defvar-local agentty-grid--style nil "Vector of per-column style-id vectors.")
-(defvar-local agentty-grid--painted nil "Vector of last-rendered row strings.")
+(defvar-local agentty-grid--dirty nil
+  "Vector of per-row flags: non-nil when that row must be re-drawn.
+Set by the decoder (which knows exactly what it touched, text OR style)
+and cleared by the renderer.")
 (defvar-local agentty-grid--styles nil "Hash: style id -> face plist.")
 (defvar-local agentty-grid--pending nil "Timer for the coalesced repaint.")
 (defvar-local agentty-grid--changed nil "Non-nil when a frame touched the grid.")
@@ -135,7 +138,7 @@ one repaint is the main smoothness win."
         agentty-grid--rows rows
         agentty-grid--text (make-vector rows nil)
         agentty-grid--style (make-vector rows nil)
-        agentty-grid--painted (make-vector rows nil))
+        agentty-grid--dirty (make-vector rows t))   ; first paint draws all
   (dotimes (y rows)
     ;; string-to-multibyte: rows are mutated in place with aset, and agentty
     ;; sends non-ASCII glyphs (box drawing, arrows, block art).  A unibyte
@@ -166,7 +169,8 @@ one repaint is the main smoothness win."
           (dotimes (y agentty-grid--rows)
             (aset agentty-grid--text y
                   (string-to-multibyte (make-string agentty-grid--cols ?\s)))
-            (fillarray (aref agentty-grid--style y) 0))
+            (fillarray (aref agentty-grid--style y) 0)
+            (aset agentty-grid--dirty y t))
           (setq agentty-grid--changed t))
         (unless (= type 2)              ; Resize carries no runs
           ;; style table
@@ -225,9 +229,21 @@ one repaint is the main smoothness win."
                                       q (+ q 4))))
                               (when (< x limit)
                                 (aset row-text x cp)
-                                (aset row-sty  x sty))
+                                (aset row-sty  x sty)
+                                ;; agentty's `col' counts COLUMNS but `len'
+                                ;; counts CODEPOINTS: a wide glyph is one
+                                ;; codepoint occupying two columns.  Reserve the
+                                ;; trailing column (blank, same style) so the
+                                ;; next run lands on the column agentty meant --
+                                ;; otherwise every cell after a wide glyph is
+                                ;; shifted and its colour bleeds one cell left.
+                                (when (and (= (char-width cp) 2) (< (1+ x) limit))
+                                  (aset row-text (1+ x) ?\s)
+                                  (aset row-sty  (1+ x) sty)
+                                  (setq x (1+ x))))
                               (setq x (1+ x) i (1+ i))))
                           (setq agentty-grid--changed t)
+                          (aset agentty-grid--dirty y t)
                           (setq p q))
                       ;; row/col out of range: still must skip the run's bytes
                                             (setq p (+ bp (agentty-grid--utf8-span s bp len)))))))))))))))
@@ -276,20 +292,20 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
                  (forward-line (1- rows))
                  (end-of-line)
                  (delete-region (point) (point-max)))))
-        ;; rewrite changed rows
+        ;; Rewrite rows the decoder marked dirty.  We must NOT compare row text
+        ;; here: a style-only change (the cursor cell moving, a highlight
+        ;; shifting) leaves the text identical while the faces differ, and
+        ;; skipping those rows left stale colour behind -- the colour "leak".
+        ;; The decoder knows exactly which rows it touched, so use that.
         (goto-char (point-min))
         (dotimes (y rows)
-          (let ((new (aref agentty-grid--text y)))
-            (unless (equal new (aref agentty-grid--painted y))
-              ;; copy-sequence: row strings are mutated IN PLACE by the decoder,
-              ;; so storing the live object here would make every later compare
-              ;; trivially equal and nothing would ever repaint.
-              (aset agentty-grid--painted y (copy-sequence new))
-              (let ((bol (line-beginning-position)))
-                (delete-region bol (line-end-position))
-                (goto-char bol)
-                (insert new)
-                (agentty-grid--face-row bol y))))
+          (when (aref agentty-grid--dirty y)
+            (aset agentty-grid--dirty y nil)
+            (let ((bol (line-beginning-position)))
+              (delete-region bol (line-end-position))
+              (goto-char bol)
+              (insert (aref agentty-grid--text y))
+              (agentty-grid--face-row bol y)))
           (forward-line))))))
 
 (defun agentty-grid--face-row (bol y)
