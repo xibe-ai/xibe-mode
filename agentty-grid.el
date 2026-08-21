@@ -202,6 +202,13 @@ deleting trailing lines — never a wholesale erase (which flickers)."
                    (insert text "\n")
                    (agentty-grid--apply-runs bol (1- (point)) runs)))))))
 
+(defun agentty-grid--window-at-tail-p (win)
+  "Non-nil if WIN is parked at (or very near) the end of the buffer.
+Used to decide whether to auto-follow new output: a terminal only scrolls with
+the tail when you haven't scrolled back to read history."
+  (let ((end (window-end win t)))
+    (or (null end) (>= end (- (point-max) 2)))))
+
 (defun agentty-grid--paint (snap)
   "Apply one incremental SNAPSHOT to the current buffer without flicker.
 SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
@@ -213,7 +220,12 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
          (live   (aref snap 6))
          (scroll (aref snap 7))
          (inhibit-read-only t)
-         (inhibit-modification-hooks t))
+         (inhibit-modification-hooks t)
+         ;; Which windows were following the tail BEFORE we mutate the buffer?
+         ;; (Must be sampled first: painting moves point-max.)
+         (following (cl-remove-if-not
+                     #'agentty-grid--window-at-tail-p
+                     (get-buffer-window-list (current-buffer) nil t))))
     (setq agentty-grid--cols cols agentty-grid--rows rows)
     ;; 1. Committed rows join the frozen prefix (above the marker).
     (agentty-grid--append-scrollback scroll)
@@ -248,10 +260,16 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       ;;    Emacs cursor on an empty line and made its last row appear to erase.
       (setq cursor-type nil)
       (ignore crow ccol cvis))
-    ;; Keep the viewport anchored at the top of the buffer (the live region
-    ;; starts there) so the window never scrolls the grid out of view.
-    (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (set-window-start win (point-min) t))))
+    ;; ── SCROLLBACK / SCROLL-FOLLOW ──
+    ;; The buffer holds the WHOLE transcript, so Emacs gives native scrollback
+    ;; (C-v/M-v, isearch, yank) and a native scrollbar for free.  Behave like a
+    ;; terminal: follow the tail only for windows that were ALREADY at the
+    ;; bottom; if the user scrolled up to read history, leave their view alone.
+    (dolist (win following)
+      (when (window-live-p win)
+        (with-selected-window win
+          (goto-char (point-max))
+          (recenter -1))))))
 
 (defvar agentty-grid--trace nil
   "When non-nil, append a diagnostic line per paint to this file path.")
@@ -354,6 +372,11 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
   ;; the buffer default; a light/tinted theme would wash them out).
   (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
   (buffer-disable-undo)
+  ;; Native scrollback UI: the buffer holds the whole transcript, so give it a
+  ;; real scrollbar (and keep it usable with the mouse wheel) like a terminal.
+  (when (display-graphic-p)
+    (setq-local vertical-scroll-bar 'right)
+    (ignore-errors (set-window-scroll-bars nil nil nil nil nil t)))
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
 
