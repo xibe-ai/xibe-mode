@@ -27,8 +27,14 @@
 The vim hybrid: glance at the gutter, type the count, jump."
   :type 'boolean :group 'agentty-lines)
 
-(defcustom agentty-lines-modes '(prog-mode conf-mode)
-  "Mode parents that get line numbers.  Everything else stays clean."
+(defcustom agentty-lines-exclude-modes
+  '(agentty-grid-mode agentty-explorer-mode agentty-search-mode
+    dired-mode ibuffer-mode help-mode Info-mode
+    special-mode messages-buffer-mode compilation-mode
+    minibuffer-mode)
+  "Modes that never get line numbers (the docks + read-only helpers).
+Everything ELSE that opens in the middle editor area gets numbers by
+default — code, text, org, config, whatever you edit."
   :type '(repeat symbol) :group 'agentty-lines)
 
 (defface agentty-lines-current
@@ -51,9 +57,25 @@ The vim hybrid: glance at the gutter, type the count, jump."
                       :inherit 'agentty-lines-current
                       :slant 'normal))
 
+(defun agentty-lines--eligible-p ()
+  "Non-nil when this buffer should show line numbers.
+The rule is by LOCATION, not mode: any buffer you actually edit in the
+middle area qualifies.  Excluded: the docks and read-only helper
+buffers (`agentty-lines-exclude-modes'), the minibuffer, and hidden
+\" *internal*\" buffers."
+  (and (not (minibufferp))
+       (not (apply #'derived-mode-p agentty-lines-exclude-modes))
+       ;; hidden/internal buffers (" *foo*") are never editor content
+       (not (string-prefix-p " " (buffer-name)))
+       ;; a real editing surface: visits a file OR is a normal writable
+       ;; buffer (scratch, org capture, etc.) — not a *special* dump
+       (or buffer-file-name
+           (derived-mode-p 'text-mode 'prog-mode 'conf-mode)
+           (not (derived-mode-p 'special-mode)))))
+
 (defun agentty-lines--enable ()
   "Turn on smart numbers in an eligible buffer."
-  (when (apply #'derived-mode-p agentty-lines-modes)
+  (when (agentty-lines--eligible-p)
     (setq-local display-line-numbers (if agentty-lines-relative 'visual t)
                 display-line-numbers-width 3
                 display-line-numbers-widen nil
