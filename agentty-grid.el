@@ -311,15 +311,23 @@ at the end (bottom visible) but whose point stopped shy of point-max
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
          (old-max (point-max))
-         ;; TAIL TEST: window-point at (or past) the old end = this window is
-         ;; following output.  Point-based, not visibility-based: a user who
-         ;; scrolled up has point up in history (scroll commands keep point
-         ;; inside the view), so they never match; a user at the bottom
-         ;; always matches — even with residual pixel-scroll vscroll, which
-         ;; the old visibility test tripped over (one pixel-scroll parked
-         ;; nonzero vscroll and the composer never stuck again).
+         ;; TAIL TEST, two arms:
+         ;;   KEEP-ATTACHED: window-point at/past the old end — robust while
+         ;;   following (residual vscroll can't detach it).
+         ;;   RE-ATTACH: the old end is visible AND vscroll is 0 — the window
+         ;;   is parked at the very bottom, at rest.  This is what re-engages
+         ;;   follow after the user scrolls back down (wheel-down leaves
+         ;;   point on the last visible line, shy of point-max, so the point
+         ;;   arm alone never re-attaches — the live region then grows below
+         ;;   the view and "overflows").  Requiring zero vscroll keeps this
+         ;;   arm from grabbing a pixel-scroll gesture that is just starting
+         ;;   up from the bottom (animation holds vscroll nonzero, and a
+         ;;   completed upward notch hides the old end).
          (tails (cl-remove-if-not
-                 (lambda (w) (>= (window-point w) old-max))
+                 (lambda (w)
+                   (or (>= (window-point w) old-max)
+                       (and (zerop (window-vscroll w))
+                            (pos-visible-in-window-p old-max w))))
                  (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
       ;; save-excursion: patches must never move buffer point — point is
