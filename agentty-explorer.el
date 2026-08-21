@@ -466,6 +466,8 @@
   ;; in an unselected dock reads as a phantom selection.
   (setq-local hl-line-sticky-flag nil)
   (hl-line-mode 1)
+  ;; HARD BOTTOM EDGE: clamp before every repaint (see --clamp-scroll).
+  (add-hook 'pre-redisplay-functions #'agentty-explorer--clamp-scroll nil t)
   (add-hook 'kill-buffer-hook
             (lambda ()
               (mapc #'file-notify-rm-watch agentty-explorer--watches)
@@ -475,25 +477,24 @@
 
 ;;;; overscroll clamp ----------------------------------------------------------
 
-(defun agentty-explorer--clamp-scroll (win start)
-  "Never let the tree scroll past its last row (`window-scroll-functions').
-Stock Emacs allows any window to scroll until the final line sits at the
-TOP, leaving a sea of blank below — wrong for a tree pane.  Clamp
-window-start so the last row can never rise above the bottom edge."
+(defun agentty-explorer--clamp-scroll (win)
+  "Clamp WIN so the tree can never scroll past its last row.
+`pre-redisplay-functions' (buffer-local): runs BEFORE the window is
+painted — prevention, not the after-the-fact correction of
+`window-scroll-functions' (which showed a bounce and could be slipped
+by pixel-scroll).  Coding buffers overscroll because Emacs's bottom
+edge has no structural limit (the top is clamped by point-min
+itself); this imposes the missing limit for the tree."
   (when (and (window-live-p win)
-             (buffer-live-p (window-buffer win)))
-    (with-current-buffer (window-buffer win)
-      (when (derived-mode-p 'agentty-explorer-mode)
-        (let ((max-start
-               (save-excursion
-                 (goto-char (point-max))
-                 (forward-line (- (1- (window-body-height win))))
-                 (line-beginning-position))))
-          (when (> start max-start)
-            (set-window-start win max-start t)
-            (set-window-vscroll win 0)))))))
-
-(add-hook 'window-scroll-functions #'agentty-explorer--clamp-scroll)
+             (eq (window-buffer win) (current-buffer)))
+    (let ((max-start
+           (save-excursion
+             (goto-char (point-max))
+             (forward-line (- (1- (window-body-height win))))
+             (line-beginning-position))))
+      (when (> (window-start win) max-start)
+        (set-window-start win max-start t)
+        (set-window-vscroll win 0)))))
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
 
