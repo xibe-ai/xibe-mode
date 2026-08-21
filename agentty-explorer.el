@@ -463,9 +463,16 @@
   "Major mode for the agentty file-tree Explorer."
   (setq-local buffer-read-only t
               cursor-in-non-selected-windows nil
-              mode-line-format nil
+              ;; NOT nil: with no mode line the tree's text body extends a
+              ;; full row lower than the editor's (whose modeline absorbs
+              ;; the boundary row) — the last visible row rendered as a
+              ;; clipped sliver pressed against the echo area.  A thin
+              ;; BLANK strip (styled by --style-modeline) ends the dock at
+              ;; the same height as the main buffer.
+              mode-line-format ""
               truncate-lines t
               agentty-explorer--expanded (make-hash-table :test 'equal))
+  (agentty-explorer--style-modeline)
   ;; A tree is not a numbered document.
   (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
   (setq-local display-line-numbers nil)
@@ -565,6 +572,18 @@ ending — elastic, like a native tree view."
           (set-window-start win max-start t))))))
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
+
+(defun agentty-explorer--style-modeline ()
+  "Make this buffer's modeline a thin, blank, background-colored strip."
+  (let ((bg (face-attribute 'default :background nil t)))
+    (face-remap-add-relative 'mode-line
+                             `(:background ,bg :foreground ,bg
+                               :box nil :height 0.4 :overline nil
+                               :underline nil))
+    (face-remap-add-relative 'mode-line-inactive
+                             `(:background ,bg :foreground ,bg
+                               :box nil :height 0.4 :overline nil
+                               :underline nil))))
 
 (defun agentty-explorer-buffer ()
   "Return the Explorer buffer, creating + rendering it if needed."
