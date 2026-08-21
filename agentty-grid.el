@@ -249,14 +249,26 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       (set-window-start win (point-min))
       (force-window-update win))))
 
+(defvar agentty-grid--trace nil
+  "When non-nil, append a diagnostic line per tick/paint to this file path.")
+
+(defun agentty-grid--log (fmt &rest args)
+  (when agentty-grid--trace
+    (let ((line (concat (format-time-string "%H:%M:%S.%3N ")
+                        (apply #'format fmt args) "\n")))
+      (write-region line nil agentty-grid--trace t 'silent))))
+
 (defun agentty-grid--tick (buf)
   "Poll BUF's session and paint if there's a new frame."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (if (and agentty-grid--handle
                (agentty-grid--alive-p agentty-grid--handle))
-          (when-let ((snap (agentty-grid--poll agentty-grid--handle)))
-            (agentty-grid--paint snap))
+          (let ((snap (agentty-grid--poll agentty-grid--handle)))
+            (agentty-grid--log "tick: snap=%s live-triples=%s"
+                               (and snap t)
+                               (and snap (length (aref snap 6))))
+            (when snap (agentty-grid--paint snap)))
         (agentty-grid--stop-timer)
         (let ((inhibit-read-only t))
           (goto-char (point-max))
@@ -387,20 +399,28 @@ PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir."
            (argstr (mapconcat #'identity args " "))
            (h (agentty-grid--spawn program argstr (or cwd "") cols rows)))
       (unless h (error "agentty-grid: failed to spawn %s" program))
+      (agentty-grid--log "spawn: prog=%s cols=%d rows=%d win-body=%sx%s handle=%s"
+                         program cols rows
+                         (window-body-width win) (window-body-height win) h)
       (setq agentty-grid--handle h
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--live-start nil)
-      ;; agentty is event-driven (fps=0): it renders on state change, not on a
-      ;; clock, and its first frame is emitted before the layout settles.  Prime
-      ;; synchronous polls (sleep-for lets wall-clock pass so agentty animates
-      ;; the splash in) so the real content is on screen the moment the dock
-      ;; appears -- not a blank buffer waiting on the timer's first tick.
-      (let ((deadline (+ (float-time) 0.6)))
-        (while (< (float-time) deadline)
+      ;; agentty is event-driven (fps=0): it emits a 1-row pre-frame before the
+      ;; layout settles, then re-renders on change.  Prime SYNCHRONOUSLY until
+      ;; we've painted a settled frame (content taller than the pre-frame) or a
+      ;; timeout — so the dock shows real content the instant it opens, never a
+      ;; lone blank line.  sleep-for lets wall-clock pass so agentty renders.
+      (let ((deadline (+ (float-time) 1.5))
+            (painted-real nil))
+        (while (and (< (float-time) deadline) (not painted-real))
           (sleep-for 0.02)
           (when-let ((snap (agentty-grid--poll h)))
-            (agentty-grid--paint snap))))
+            (agentty-grid--paint snap)
+            ;; a "real" frame has settled content: more than a couple rows
+            (when (> (aref snap 1) 3) (setq painted-real t))))
+        (agentty-grid--log "prime done: real=%s buf-lines=%s"
+                           painted-real (count-lines (point-min) (point-max))))
       (agentty-grid--start-timer)
       buf)))
 
