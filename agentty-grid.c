@@ -171,36 +171,6 @@ static int cp_width(uint32_t c) {
     return 1;
 }
 
-/* COMMIT: the top n rows scrolled into history.  Copy them into the scrollback
- * store, then shift the live grid up by n and blank the exposed tail. */
-static void commit_scrollback(Session *s, int n) {
-    if (n <= 0) return;
-    if (n > s->rows) n = s->rows;
-    /* grow the scrollback store to hold n more rows */
-    if (s->scroll_len + n > s->scroll_cap) {
-        int nc = s->scroll_cap ? s->scroll_cap * 2 : 256;
-        while (nc < s->scroll_len + n) nc *= 2;
-        Cell *ns = realloc(s->scroll, (size_t)nc * s->cols * sizeof(Cell));
-        if (!ns) return;                 /* OOM: drop the commit, keep going */
-        s->scroll = ns; s->scroll_cap = nc;
-    }
-    /* append the top n live rows */
-    memcpy(s->scroll + (size_t)s->scroll_len * s->cols,
-           s->grid,
-           (size_t)n * s->cols * sizeof(Cell));
-    s->scroll_len += n;
-    /* shift the live grid up by n rows */
-    int kept = s->rows - n;
-    if (kept > 0)
-        memmove(s->grid, s->grid + (size_t)n * s->cols,
-                (size_t)kept * s->cols * sizeof(Cell));
-    for (int i = kept * s->cols; i < s->rows * s->cols; ++i) {
-        s->grid[i].ch = ' '; s->grid[i].style = 0;
-    }
-    /* every live row shifted -> all dirty; new scrollback awaits drain */
-    s->full_repaint = 1;
-}
-
 /* ------------------------------------------------------------- frame decode */
 
 /* Little-endian readers over a buffer with bounds. */
@@ -220,17 +190,69 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
     rd8(&r);                                   /* reserved */
     uint16_t cols = rd16(&r);
     uint16_t rows = rd16(&r);
-    uint16_t base = rd16(&r);
+    int16_t  base = (int16_t)rd16(&r);   /* signed: Commit uses -committed */
 
-    /* COMMIT frames: IGNORED.  agentty's grid Commit assumes an inline
-     * scrolling model where committed rows leave the viewport permanently.
-     * Our host is a FIXED viewport (the live region always mirrors agentty's
-     * current screen, redrawn in place), so honouring commits duplicated the
-     * live rows into scrollback while agentty also kept re-rendering them ->
-     * the ghosted composer/status bar.  Scrolling through history is agentty's
-     * job (it re-renders the viewport as you scroll inside it); we just mirror
-     * whatever agentty currently shows. */
+    /* COMMIT: `rows` header = the COMMIT COUNT (rows scrolling into history);
+     * the runs carry those rows' content with base = -committed so run rows are
+     * 0-based within this committed batch.  We decode them into `count` fresh
+     * scrollback rows and append to the store.  agentty has ALREADY removed
+     * these rows from the live viewport (the viewport starts after the
+     * committed prefix), so there is NO shift and NO duplication here. */
     if (type == 6 /*COMMIT*/) {
+        int count = rows;
+        if (count <= 0 || cols < 1) return;
+        /* grow the scrollback store by `count` rows */
+        if (s->scroll_len + count > s->scroll_cap) {
+            int nc = s->scroll_cap ? s->scroll_cap : 256;
+            while (nc < s->scroll_len + count) nc *= 2;
+            Cell *ns = realloc(s->scroll, (size_t)nc * cols * sizeof(Cell));
+            if (!ns) return;
+            s->scroll = ns; s->scroll_cap = nc;
+        }
+        Cell *dst = s->scroll + (size_t)s->scroll_len * cols;
+        for (int i = 0; i < count * cols; ++i){ dst[i].ch=' '; dst[i].style=0; dst[i].width=1; }
+        /* optional style table for this frame */
+        if (flags & 1) {
+            uint16_t nst = rd16(&r);
+            for (int k = 0; k < nst && r.ok; ++k) {
+                uint16_t id = rd16(&r);
+                GColor fg = rdcolor(&r); GColor bg = rdcolor(&r);
+                uint16_t attrs = rd16(&r);
+                if (id < MAX_STYLES) {
+                    s->styles[id].valid = 1;
+                    s->styles[id].fg = fg; s->styles[id].bg = bg;
+                    s->styles[id].attrs = attrs;
+                }
+            }
+        }
+        uint16_t nruns = rd16(&r);
+        for (int k = 0; k < nruns && r.ok; ++k) {
+            uint16_t row = rd16(&r);
+            uint16_t col = rd16(&r);
+            uint16_t rlen = rd16(&r);
+            uint16_t style = rd16(&r);
+            int y = base + row;            /* base = -committed -> 0-based batch */
+            int x = col;
+            for (int c = 0; c < rlen && r.ok; ++c) {
+                uint32_t cp = 0;
+                unsigned char lead = rd8(&r);
+                int nb = (lead < 0x80) ? 1 : (lead < 0xE0) ? 2 : (lead < 0xF0) ? 3 : 4;
+                if (nb == 1) cp = lead;
+                else { cp = lead & (0xFF >> (nb + 1));
+                       for (int b = 1; b < nb; ++b) cp = (cp << 6) | (rd8(&r) & 0x3F); }
+                int wcw = cp_width(cp); if (wcw == 0) wcw = 1;
+                if (y >= 0 && y < count && x >= 0 && x < cols) {
+                    Cell *cell = &dst[y * cols + x];
+                    cell->ch = cp ? cp : ' '; cell->style = style; cell->width = (uint8_t)wcw;
+                    if (wcw == 2 && x + 1 < cols) {
+                        Cell *t = &dst[y * cols + x + 1];
+                        t->ch = 0; t->style = style; t->width = 0;
+                    }
+                }
+                x += wcw;
+            }
+        }
+        s->scroll_len += count;
         return;
     }
 
