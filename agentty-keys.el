@@ -19,6 +19,8 @@
     (define-key m (kbd "C-S-e")     #'agentty-explorer-reveal)    ; reveal in tree
     (define-key m (kbd "C-c a a")   #'agentty-toggle)
     (define-key m (kbd "C-c a r")   #'agentty-restart)
+    (define-key m (kbd "C-c a t")   #'agentty-follow-along-toggle)
+    (define-key m (kbd "C-c a g")   #'agentty-follow-visit-last)
     (define-key m (kbd "C-c a s")   #'agentty-send-region)
     (define-key m (kbd "C-c a d")   #'agentty-send-defun)
     (define-key m (kbd "C-c a f")   #'agentty-send-buffer)

@@ -141,7 +141,6 @@ Explorer, finder, search, and the agent all re-scope to it.
 
 ;; Agent
 (setq agentty-program "~/projects/agentty/build/agentty" ; explicit binary
-      agentty-backend 'auto          ; 'grid | 'vterm
       agentty-follow-along t
       agentty-sandbox nil            ; e.g. "off"
       agentty-args '())
@@ -150,7 +149,9 @@ Explorer, finder, search, and the agent all re-scope to it.
 (setq agentty-tabs t
       agentty-minimal-modeline t
       agentty-block-cursor t
-      agentty-lines-relative t)
+      agentty-lines-relative t
+      agentty-editor-truncate-lines t   ; no line wrap in editor buffers
+      agentty-editor-text-scale -1)     ; editor font one step smaller (0 = off)
 
 ;; Search
 (setq agentty-search-rg-args '("--smart-case" "--hidden" "--glob" "!.git/"))

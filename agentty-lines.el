@@ -27,6 +27,20 @@
 The vim hybrid: glance at the gutter, type the count, jump."
   :type 'boolean :group 'agentty-lines)
 
+(defcustom agentty-editor-truncate-lines t
+  "When non-nil, disable line wrapping in editor (middle-area) buffers.
+Long lines are clipped at the window edge (horizontal scroll) instead of
+wrapping — the code-editor default.  Applies to the same buffers that get
+smart line numbers, so the docks are unaffected."
+  :type 'boolean :group 'agentty-lines)
+
+(defcustom agentty-editor-text-scale -1
+  "Text-scale step applied to editor (middle-area) buffers.
+Each step is `text-scale-mode-step' of the frame font (default -1 = one
+step smaller).  0 leaves the font untouched.  Applies only to editable
+middle-area buffers, not the Explorer / agentty docks."
+  :type 'integer :group 'agentty-lines)
+
 (defcustom agentty-lines-exclude-modes
   '(agentty-grid-mode agentty-explorer-mode agentty-search-mode
     dired-mode ibuffer-mode help-mode Info-mode
@@ -81,7 +95,26 @@ buffers (`agentty-lines-exclude-modes'), the minibuffer, and hidden
                 display-line-numbers-widen nil
                 ;; current line shows its ABSOLUTE number in relative
                 ;; mode — that's the hybrid part:
-                display-line-numbers-current-absolute t)))
+                display-line-numbers-current-absolute t)
+    (agentty-lines--apply-editor-look)))
+
+(defun agentty-lines--apply-editor-look ()
+  "Apply editor-only display prefs (no wrap, smaller font) to this buffer.
+Buffer-local; runs only in eligible (middle-area) buffers, so the docks
+keep their own settings.  Idempotent — safe to re-run on major-mode change."
+  ;; No line wrapping: clip long lines at the window edge (horizontal
+  ;; scroll), the code-editor default.  `visual-line-mode' fights
+  ;; truncate-lines, so turn it off first.
+  (when agentty-editor-truncate-lines
+    (when (bound-and-true-p visual-line-mode) (visual-line-mode -1))
+    (setq-local truncate-lines t
+                word-wrap nil))
+  ;; One-step-smaller font, buffer-locally — doesn't touch the docks or the
+  ;; frame default.  text-scale is remembered per buffer.
+  (when (and (integerp agentty-editor-text-scale)
+             (/= agentty-editor-text-scale 0)
+             (fboundp 'text-scale-set))
+    (text-scale-set agentty-editor-text-scale)))
 
 ;;;###autoload
 (define-minor-mode agentty-lines-mode
@@ -97,7 +130,15 @@ buffers (`agentty-lines-exclude-modes'), the minibuffer, and hidden
     (remove-hook 'after-change-major-mode-hook #'agentty-lines--enable)
     (dolist (b (buffer-list))
       (with-current-buffer b
-        (kill-local-variable 'display-line-numbers)))))
+        (kill-local-variable 'display-line-numbers)
+        ;; revert the editor look we applied
+        (kill-local-variable 'truncate-lines)
+        (kill-local-variable 'word-wrap)
+        (when (and (boundp 'text-scale-mode-amount)
+                   (integerp agentty-editor-text-scale)
+                   (/= agentty-editor-text-scale 0)
+                   (fboundp 'text-scale-set))
+          (text-scale-set 0))))))
 
 ;;;###autoload
 (defun agentty-lines-toggle-relative ()

@@ -18,14 +18,15 @@
 ;;   | file tree |      your buffers    |  agentty TUI    |
 ;;   +-----------+----------------------+-----------------+
 ;;
-;; Built on standard Emacs libraries; vterm is used for the Agent dock only
-;; (the one terminal that renders agentty's animated TUI faithfully).  When the
-;; agent touches a file it emits a private OSC that agentty intercepts to open
-;; the file natively -- follow-along, not a chat box.
+;; Built entirely on standard Emacs libraries.  The Agent dock renders
+;; agentty's animated TUI natively from binary grid frames (agentty-grid.el
+;; + a small dynamic module) -- no vterm, no external terminal dependency.
+;; When the agent touches a file it emits a private OSC that we intercept to
+;; open the file natively -- follow-along, not a chat box.
 ;;
 ;; Usage:
 ;;   (require 'agentty)
-;;   (agentty-mode 1)        ; global; opens the Explorer on the current project
+;;   (agentty-mode 1)        ; global; opens the Explorer + agentty on the project
 ;;
 ;; Keys (Zed-like): C-p find file, C-S-p palette, C-b toggle Explorer,
 ;; C-\\ toggle Agent, C-S-e reveal file in Explorer.
@@ -49,6 +50,10 @@
 
 (defcustom agentty-open-explorer-on-start t
   "When non-nil, `agentty-mode' opens the Explorer dock."
+  :type 'boolean :group 'agentty)
+
+(defcustom agentty-open-agent-on-start t
+  "When non-nil, `agentty-mode' opens the agentty (Agent) dock on start."
   :type 'boolean :group 'agentty)
 
 (defcustom agentty-auto-reveal t
@@ -91,7 +96,9 @@
         (add-hook 'agentty-workspace-change-hook #'agentty--watch-workspace)
         (agentty--watch-workspace)
         (when agentty-open-explorer-on-start
-          (agentty-explorer-show)))
+          (agentty-explorer-show))
+        (when agentty-open-agent-on-start
+          (ignore-errors (agentty-show))))
     (remove-hook 'find-file-hook #'agentty--after-find-file)
     (remove-hook 'agentty-workspace-change-hook #'agentty--watch-workspace)
     (when agentty--file-notify
