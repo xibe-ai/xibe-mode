@@ -1,8 +1,8 @@
 ;;; agentty.el --- A clean, Zed-like IDE for Emacs, powered by agentty  -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2025 1ay1
-;; Author: 1ay1
-;; URL: https://github.com/1ay1/agentty
+;; Copyright (C) 2025 Ayush Bhat
+;; Author: Ayush Bhat <tfeayush@gmail.com>
+;; URL: https://github.com/1ay1/agentty-mode
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, project
