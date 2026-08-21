@@ -341,12 +341,14 @@ yanks a scrolled-up user back to the bottom."
           (cond
            ;; A wheel/scroll gesture is in flight (latch) or the window is
            ;; mid pixel-scroll (partial-line vscroll): do NOT move the view.
-           ;; Only park window-point back where it was so the selected
-           ;; window's redisplay doesn't chase buffer point into the live
-           ;; region — that alone was the original snap-to-bottom bug.
+           ;; Park window-point AT WINDOW-START — always inside the view the
+           ;; gesture just produced.  (Parking it at the pre-replay position
+           ;; blocked downward scrolling: once start moved below that stale
+           ;; point, redisplay's keep-point-visible rule scrolled the window
+           ;; back up every batch — wheel-up worked, wheel-down "refused".)
            ((or (agentty-grid--latched-p)
                 (not (zerop (window-vscroll win))))
-            (set-window-point win (marker-position pt)))
+            (set-window-point win (window-start win)))
            (tail
             (set-window-point win (point-max))
             (let ((want (agentty-grid--tail-start win)))
