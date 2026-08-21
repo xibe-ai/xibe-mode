@@ -369,7 +369,16 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
               buffer-read-only t
               cursor-in-non-selected-windows nil
               show-trailing-whitespace nil
-              global-hl-line-mode nil)
+              global-hl-line-mode nil
+              ;; the grid draws its own cells edge-to-edge; kill line-wrap glyphs
+              ;; and any hl-line/whitespace overlays that would fight it.
+              line-move-visual nil)
+  ;; Pin a stable dark background + light default foreground for THIS buffer,
+  ;; independent of the user's theme.  agentty's grid sends explicit colours for
+  ;; styled cells, but unstyled cells inherit the buffer `default' — under a
+  ;; light or oddly-tinted theme that made text render invisible.  A buffer-
+  ;; local face remap fixes the canvas without touching the global theme.
+  (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
   (buffer-disable-undo)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
