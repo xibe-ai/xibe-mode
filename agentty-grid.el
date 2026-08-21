@@ -752,7 +752,14 @@ position arithmetic only, no-op when every window is already correct.")
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (when (get-buffer-window buf t)
-        (condition-case nil (agentty-grid--reconcile-views)
+        (condition-case nil
+            (progn
+              (agentty-grid--reconcile-views)
+              ;; settle pulse for the gesture-passive bottom clamp: a
+              ;; fling that ENDED overscrolled has nothing else to snap
+              ;; it back in a quiet pane.
+              (dolist (win (get-buffer-window-list buf nil t))
+                (agentty-grid--clamp-scroll win)))
           (error nil))))))
 
 (defun agentty-grid--on-kill ()

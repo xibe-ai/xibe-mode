@@ -506,6 +506,30 @@ terminal pane's latch).")
 
 ;;;; overscroll clamp ----------------------------------------------------------
 
+(defvar-local agentty-explorer--settle-timer nil
+  "Pending settle check for an overscrolled window.")
+
+(defun agentty-explorer--settle (buf)
+  "Clamp BUF's windows now if the gesture ended; else re-check shortly.
+The pre-redisplay clamp is gesture-passive, so a fling can END past the
+edge — and with nothing triggering a redisplay in a quiet tree, the
+overscrolled view would just SIT there.  This timer is the missing
+pulse: it fires after the latch window, clamps if quiet, or re-arms if
+the user is still scrolling."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq agentty-explorer--settle-timer nil)
+      (if (agentty-explorer--scroll-quiet-p)
+          (dolist (win (get-buffer-window-list buf nil t))
+            (agentty-explorer--clamp-scroll win))
+        (agentty-explorer--arm-settle)))))
+
+(defun agentty-explorer--arm-settle ()
+  (unless (timerp agentty-explorer--settle-timer)
+    (setq agentty-explorer--settle-timer
+          (run-with-timer 0.35 nil #'agentty-explorer--settle
+                          (current-buffer)))))
+
 (defun agentty-explorer--clamp-scroll (win)
   "Clamp WIN so the tree can never REST past its last row.
 GESTURE-AWARE: while a wheel gesture is in flight (recent scroll input
@@ -515,10 +539,14 @@ broken wheel (the same bug the terminal pane had).  Overscroll during
 a fling is allowed and settles back within a beat of the gesture
 ending — elastic, like a native tree view."
   (when (and (window-live-p win)
-             (eq (window-buffer win) (current-buffer))
-             (agentty-explorer--scroll-quiet-p)
-             (zerop (window-vscroll win)))
-    (let* ((lh (+ (frame-char-height (window-frame win))
+             (eq (window-buffer win) (current-buffer)))
+    (if (not (and (agentty-explorer--scroll-quiet-p)
+                  (zerop (window-vscroll win))))
+        ;; gesture in flight: don't touch the window — but ARM the settle
+        ;; pulse so the overscroll can't persist once the gesture ends
+        ;; (without it, nothing may redisplay a quiet tree again).
+        (agentty-explorer--arm-settle)
+      (let* ((lh (+ (frame-char-height (window-frame win))
                   ;; line-spacing adds per-row pixels (buffer-local or
                   ;; frame default; a float means fraction of char height)
                   (let ((ls (or line-spacing
@@ -527,14 +555,14 @@ ending — elastic, like a native tree view."
                     (if (floatp ls)
                         (round (* ls (frame-char-height (window-frame win))))
                       ls))))
-           (rows (max 1 (/ (window-body-height win t) lh)))
-           (max-start
-            (save-excursion
-              (goto-char (point-max))
-              (forward-line (- (1- rows)))
-              (line-beginning-position))))
-      (when (> (window-start win) max-start)
-        (set-window-start win max-start t)))))
+             (rows (max 1 (/ (window-body-height win t) lh)))
+             (max-start
+              (save-excursion
+                (goto-char (point-max))
+                (forward-line (- (1- rows)))
+                (line-beginning-position))))
+        (when (> (window-start win) max-start)
+          (set-window-start win max-start t))))))
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
 
