@@ -18,7 +18,7 @@
  *
  * agentty-grid--feed(H, bytes) returns a vector of OPS the host replays:
  *
- *     ["resize" ROWS]                 the surface is now ROWS lines tall
+ *     ["resize" ROWS COLS]            the surface is now ROWS x COLS
  *     ["clear"]                       wipe the surface
  *     [ROW COL "text" [fg bg attrs]]  overwrite line ROW cols [COL,COL+len)
  *
@@ -127,8 +127,10 @@ static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
     }
 
     if (type == 2) {                                   /* Resize */
-        emacs_value v[2] = { e->make_string(e, "resize", 6), e->make_integer(e, rows) };
-        op_push(t, e->funcall(e, e->intern(e, "vector"), 2, v));
+        emacs_value v[3] = { e->make_string(e, "resize", 6),
+                             e->make_integer(e, rows),
+                             e->make_integer(e, cols) };
+        op_push(t, e->funcall(e, e->intern(e, "vector"), 3, v));
         return;
     }
     if (type == 4) {                                   /* Clear */

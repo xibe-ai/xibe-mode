@@ -249,13 +249,16 @@ deterministic: normalize the region to end in a newline, then
       (when (> cover 0) (delete-region (+ beg n) (+ beg n cover)))
       (when face (put-text-property beg (+ beg n) 'face face)))))
 
-(defun agentty-grid--resize (rows)
-  "Set the LIVE region to exactly ROWS lines.  History is untouched.
-maya emits Resize before a FULL frame (shrink/width change: every live row is
-re-stated) and before growth diffs (new tail rows follow).  We only adjust the
-line COUNT of the live region — truncate extras on shrink, append blanks on
-grow.  Without the truncate, stale rows below the new content would survive
-and corrupt the display."
+(defun agentty-grid--resize (rows &optional cols)
+  "Set the LIVE region to exactly ROWS lines (and ≤ COLS columns).
+History is untouched.  maya emits Resize before a FULL frame
+(shrink/width change: every live row is re-stated) and before growth
+diffs (new tail rows follow).  Adjust the line COUNT (truncate extras
+on shrink, append blanks on grow) AND, when COLS is given, truncate
+every live line's tail past COLS: on a NARROWING resize the re-stating
+runs only cover [0, new-width) — characters beyond that from the old
+width were never overwritten and survived as a garbled right-edge
+strip."
   (setq agentty-grid--surface rows)
   (let* ((inhibit-read-only t)
          (have (agentty-grid--live-lines)))
@@ -264,7 +267,16 @@ and corrupt the display."
       (agentty-grid--ensure-lines rows))
      ((> have rows)
       (goto-char (agentty-grid--home-pos)) (forward-line rows)
-      (delete-region (point) (point-max))))))
+      (delete-region (point) (point-max))))
+    ;; width truncation: every live line loses its tail beyond COLS
+    (when (and cols (> cols 0))
+      (goto-char (agentty-grid--home-pos))
+      (while (not (eobp))
+        (let ((eol (line-end-position))
+              (cut (+ (point) cols)))
+          (when (> eol cut)
+            (delete-region cut eol)))
+        (forward-line 1)))))
 
 (defun agentty-grid--clear ()
   "Blank the LIVE region.  Frozen history above home is never touched —
@@ -307,7 +319,9 @@ last history row (oracle-caught off-by-one)."
                               (let ((tri (aref op 3)))
                                 (and tri (agentty-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
-       ((equal head "resize") (agentty-grid--resize (aref op 1)))
+       ((equal head "resize") (agentty-grid--resize (aref op 1)
+                                                    (and (> (length op) 2)
+                                                         (aref op 2))))
        ((equal head "clear")  (agentty-grid--clear))
        ((equal head "commit") (agentty-grid--commit (aref op 1)))))))
 
