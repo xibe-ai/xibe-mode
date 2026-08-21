@@ -1,0 +1,88 @@
+;; ORACLE: random frame sequences through the REAL decoder+replay vs a
+;; trivial reference model. Any divergence = the corruption, minimized.
+(load "/home/ayush/projects/agentty-mode/agentty-grid.el" nil t)
+(agentty-grid-available-p)
+(defun enc-u16 (n) (unibyte-string (logand n 255) (ash n -8)))
+(defun gframe (type cols rows base payload)
+  (concat "\e_G" (unibyte-string 1 type 0 0)
+          (enc-u16 cols) (enc-u16 rows) (enc-u16 base) payload "\e\\"))
+(defun gruns (rs)
+  (apply #'concat (enc-u16 (length rs))
+         (mapcar (lambda (r)
+                   (concat (enc-u16 (nth 0 r)) (enc-u16 (nth 1 r))
+                           (enc-u16 (length (nth 2 r))) (enc-u16 0) (nth 2 r)))
+                 rs)))
+;; reference model -------------------------------------------------------------
+(defvar m-hist nil)  ; list of committed row strings (in order)
+(defvar m-live nil)  ; vector-of-strings live region (list)
+(defun m-ensure-rows (n) (while (< (length m-live) n) (setq m-live (append m-live (list "")))))
+(defun m-patch (row col text)
+  (m-ensure-rows (1+ row))
+  (let* ((line (nth row m-live))
+         (line (if (< (length line) col)
+                   (concat line (make-string (- col (length line)) ?\s))
+                 line))
+         (new (concat (substring line 0 col) text
+                      (if (> (length line) (+ col (length text)))
+                          (substring line (+ col (length text))) ""))))
+    (setf (nth row m-live) new)))
+(defun m-resize (rows)
+  (if (> (length m-live) rows)
+      (setq m-live (cl-subseq m-live 0 rows))
+    (m-ensure-rows rows)))
+(defun m-clear () (setq m-live nil))
+(defun m-commit (n)
+  (m-ensure-rows n)
+  (setq m-hist (append m-hist (cl-subseq m-live 0 n))
+        m-live (nthcdr n m-live)))
+(defun m-expected ()
+  ;; HISTORY IS IMMUTABLE (blank rows included), each line newline-terminated.
+  ;; Only trailing blank LIVE rows trim; no final newline after live content.
+  (let ((live m-live))
+    (while (and live (string-match-p "\\`[ \t]*\\'" (car (last live))))
+      (setq live (butlast live)))
+    (concat (mapconcat (lambda (r) (concat r "\n")) m-hist "")
+            (string-join live "\n"))))
+;; driver ----------------------------------------------------------------------
+(defun run-oracle (seed steps)
+  (random (format "seed%d" seed))
+  (setq m-hist nil m-live nil)
+  (with-temp-buffer
+    (setq-local agentty-grid--term (agentty-grid--new))
+    (cl-block oracle
+      (dotimes (step steps)
+        (let* ((choice (random 10)) frame)
+          (cond
+           ((< choice 5)  ; DIFF: 1-4 runs at random rows/cols
+            (let ((rs nil))
+              (dotimes (_ (1+ (random 4)))
+                (let ((row (random 12)) (col (random 8))
+                      (text (format "%c%c%c" (+ ?a (random 26)) (+ ?a (random 26)) (+ ?a (random 26)))))
+                  (push (list row col text) rs)
+                  (m-patch row col text)))
+              (setq frame (gframe 0 80 12 0 (gruns (nreverse rs))))))
+           ((< choice 7)  ; RESIZE
+            (let ((rows (1+ (random 14))))
+              (m-resize rows)
+              (setq frame (gframe 2 80 rows 0 (enc-u16 0)))))
+           ((< choice 8)  ; CLEAR
+            (m-clear)
+            (setq frame (gframe 4 80 0 0 (enc-u16 0))))
+           (t             ; COMMIT 1-3
+            (let ((n (1+ (random 3))))
+              (m-commit n)
+              (setq frame (gframe 6 0 n 0 (enc-u16 0))))))
+          (agentty-grid--apply-chunks (list (agentty-grid--feed agentty-grid--term frame)))
+          (let ((got (buffer-substring-no-properties (point-min) (point-max)))
+                (want (m-expected)))
+            (unless (equal got want)
+              (princ (format "MISMATCH seed=%d step=%d\nWANT=<%s>\nGOT =<%s>\n"
+                             seed step
+                             (replace-regexp-in-string "\n" "|" want)
+                             (replace-regexp-in-string "\n" "|" got)))
+              (cl-return-from oracle nil)))))
+      t)))
+(let ((fails 0))
+  (dotimes (seed 30)
+    (unless (run-oracle seed 60) (cl-incf fails)))
+  (princ (format "oracle: %d/30 seeds failed\n" fails)))
