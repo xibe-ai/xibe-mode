@@ -548,6 +548,31 @@ at the end (bottom visible) but whose point stopped shy of point-max
                (not (eq (nth 2 (window-scroll-bars win)) 'right)))
       (ignore-errors (set-window-scroll-bars win nil 'right nil nil t)))))
 
+(defun agentty-grid--clamp-scroll (win start)
+  "Never scroll past the last CONTENT row (`window-scroll-functions').
+Stock Emacs lets a window scroll until the final line reaches the top;
+with the live surface's trailing blank pad this shows a full window of
+nothing.  Clamp window-start so the last non-blank row can never rise
+above the bottom edge.  Runs only on the overshoot boundary, so normal
+gestures never feel it."
+  (when (and (window-live-p win)
+             (buffer-live-p (window-buffer win)))
+    (with-current-buffer (window-buffer win)
+      (when (derived-mode-p 'agentty-grid-mode)
+        (let* ((eff-end (save-excursion
+                          (goto-char (point-max))
+                          (skip-chars-backward " \t\n")
+                          (line-end-position)))
+               (max-start (save-excursion
+                            (goto-char eff-end)
+                            (forward-line (- (1- (window-body-height win))))
+                            (line-beginning-position))))
+          (when (> start max-start)
+            (set-window-start win max-start t)
+            (set-window-vscroll win 0)))))))
+
+(add-hook 'window-scroll-functions #'agentty-grid--clamp-scroll)
+
 (define-derived-mode agentty-grid-mode special-mode "agentty"
   "Major mode for an agentty session decoded from its inline ANSI stream."
   (setq-local truncate-lines t

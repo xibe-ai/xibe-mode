@@ -179,7 +179,16 @@
          (name-col (+ (* 2 depth) 2))
          (label (propertize (concat name (if dirp "/" ""))
                             'face (agentty-explorer--face-for abs dirp))))
-    (propertize (concat indent chevron label "\n")
+    ;; mouse-face on chevron+label ONLY — not the indent, not the newline.
+    ;; A row-wide span (old code) highlights to the window edge on hover,
+    ;; which reads as "the whole pane is selected".  follow-link makes a
+    ;; single mouse-1 a real click (Emacs's canonical clickable-text
+    ;; protocol; without it mouse-1 is drag-region and clicks feel dead).
+    (propertize (concat indent
+                        (propertize (concat chevron label)
+                                    'mouse-face 'highlight
+                                    'follow-link t)
+                        "\n")
                 'agentty-path abs
                 'agentty-dir dirp
                 'agentty-depth depth
@@ -401,12 +410,24 @@
 
 ;;;; mode ----------------------------------------------------------------------
 
+(defun agentty-explorer-mouse-open (event)
+  "Open/toggle the entry under the mouse click EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (agentty-explorer-open))
+
 (defvar agentty-explorer-mode-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "RET")   #'agentty-explorer-open)
     (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
-    (define-key m [mouse-1]     (lambda (e) (interactive "e")
-                                  (mouse-set-point e) (agentty-explorer-open)))
+    ;; mouse-2 is what follow-link translates a single mouse-1 into; bind
+    ;; mouse-1 too for clicks on the indent area.  double-mouse-1 must be
+    ;; IGNORED: the single click already toggled — letting the double event
+    ;; toggle again collapses what the first click expanded (the "shake").
+    (define-key m [mouse-1]        #'agentty-explorer-mouse-open)
+    (define-key m [mouse-2]        #'agentty-explorer-mouse-open)
+    (define-key m [double-mouse-1] #'ignore)
+    (define-key m [triple-mouse-1] #'ignore)
     (define-key m (kbd "n")     #'next-line)
     (define-key m (kbd "p")     #'previous-line)
     (define-key m (kbd "j")     #'next-line)
@@ -434,6 +455,9 @@
   ;; A tree is not a numbered document.
   (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
   (setq-local display-line-numbers nil)
+  ;; Current-line highlight only in the SELECTED window — a sticky hl-line
+  ;; in an unselected dock reads as a phantom selection.
+  (setq-local hl-line-sticky-flag nil)
   (hl-line-mode 1)
   (add-hook 'kill-buffer-hook
             (lambda ()
@@ -441,6 +465,28 @@
               (when (timerp agentty-explorer--refresh-timer)
                 (cancel-timer agentty-explorer--refresh-timer)))
             nil t))
+
+;;;; overscroll clamp ----------------------------------------------------------
+
+(defun agentty-explorer--clamp-scroll (win start)
+  "Never let the tree scroll past its last row (`window-scroll-functions').
+Stock Emacs allows any window to scroll until the final line sits at the
+TOP, leaving a sea of blank below — wrong for a tree pane.  Clamp
+window-start so the last row can never rise above the bottom edge."
+  (when (and (window-live-p win)
+             (buffer-live-p (window-buffer win)))
+    (with-current-buffer (window-buffer win)
+      (when (derived-mode-p 'agentty-explorer-mode)
+        (let ((max-start
+               (save-excursion
+                 (goto-char (point-max))
+                 (forward-line (- (1- (window-body-height win))))
+                 (line-beginning-position))))
+          (when (> start max-start)
+            (set-window-start win max-start t)
+            (set-window-vscroll win 0)))))))
+
+(add-hook 'window-scroll-functions #'agentty-explorer--clamp-scroll)
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
 
