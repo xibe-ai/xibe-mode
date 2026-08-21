@@ -238,8 +238,13 @@ and cleared by the renderer.")
                                 ;; otherwise every cell after a wide glyph is
                                 ;; shifted and its colour bleeds one cell left.
                                 (when (and (= (char-width cp) 2) (< (1+ x) limit))
+                                  ;; Trailing half of a wide glyph.  It is
+                                  ;; covered on screen by the glyph itself, so
+                                  ;; it carries NO style — giving it the glyph's
+                                  ;; style would claim a face for a cell that
+                                  ;; never renders one.
                                   (aset row-text (1+ x) ?\s)
-                                  (aset row-sty  (1+ x) sty)
+                                  (aset row-sty  (1+ x) 0)
                                   (setq x (1+ x))))
                               (setq x (1+ x) i (1+ i))))
                           (setq agentty-grid--changed t)
@@ -293,15 +298,27 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
              (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t)
+          ;; Paint the whole frame ATOMICALLY.  This runs in a process filter,
+          ;; and Emacs may redisplay between our buffer edits — showing a
+          ;; half-updated screen, which is the flicker.  Suppress redisplay for
+          ;; the duration; Emacs repaints once when we're done.
+          (inhibit-redisplay t)
           (rows agentty-grid--rows))
       (save-excursion
-        ;; make the buffer exactly ROWS lines
+        ;; Make the buffer exactly ROWS lines.  Count with forward-line (cheap,
+        ;; no regexp scan of the whole buffer like `how-many' did every frame),
+        ;; and when growing, insert each new line WITH ITS CONTENT rather than a
+        ;; blank to be filled later — a blank-then-fill pass can be caught by
+        ;; redisplay in between, which is what made new rows flicker.
         (goto-char (point-min))
-        (let ((have (1+ (how-many "\n" (point-min) (point-max)))))
+        (let ((have (count-lines (point-min) (point-max))))
           (cond ((< have rows)
                  (goto-char (point-max))
-                 (dotimes (_ (- rows have))
-                   (insert "\n" (make-string agentty-grid--cols ?\s))))
+                 (let ((y have))
+                   (while (< y rows)
+                     (insert "\n" (or (aref agentty-grid--text y) ""))
+                     (aset agentty-grid--dirty y t)   ; faces still needed
+                     (setq y (1+ y)))))
                 ((> have rows)
                  (goto-char (point-min))
                  (forward-line (1- rows))
@@ -454,13 +471,18 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
 ;;;; mode ----------------------------------------------------------------------
 
 (defun agentty-grid--apply-scroll-bars ()
-  "Force a right-hand vertical scroll bar on every window showing this buffer.
+  "Give every window showing this buffer a right-hand vertical scroll bar.
 A side window (the dock) does not inherit the buffer's `vertical-scroll-bar',
-so set it explicitly per window."
+so set it per window — but ONLY when it differs, since re-setting it forces a
+window-configuration change, and doing that on every config change (which our
+own call then triggers) churned the layout and corrupted the display."
   (dolist (win (get-buffer-window-list (current-buffer) nil t))
     (when (window-live-p win)
-      (ignore-errors
-        (set-window-scroll-bars win nil 'right nil nil t)))))
+      (let ((cur (window-scroll-bars win)))
+        ;; cur = (width cols vtype htype hcols persistent) — vtype is nth 2
+        (unless (eq (nth 2 cur) 'right)
+          (ignore-errors
+            (set-window-scroll-bars win nil 'right nil nil t)))))))
 
 (define-derived-mode agentty-grid-mode special-mode "agentty:grid"
   "Major mode for an agentty session rendered from binary grid frames."
