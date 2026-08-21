@@ -28,14 +28,13 @@
   "Terminal renderer for the agentty dock."
   :group 'agentty)
 
-(defcustom agentty-grid-timer-delay 0.1
+(defcustom agentty-grid-timer-delay 0.03
   "Seconds to coalesce output before repainting (vterm uses 0.1).
 
-This is THE knob for flicker.  Terminal output does not need 60fps: you
-cannot read faster than ~10 updates a second, and every repaint is a chance
-for Emacs to redisplay a region.  vterm ships 0.1s (10fps) for exactly this
-reason.  Lower it for snappier feedback, raise it if the display still
-churns."
+Coalesces a burst of output into one repaint.  vterm ships 0.1 (10fps),
+which is smooth but feels laggy for an interactive composer, so we default
+to 0.03 (~30fps).  Raise it toward 0.1 if the display churns, lower it for
+snappier feedback."
   :type 'number :group 'agentty-grid)
 
 ;;;; module --------------------------------------------------------------------
@@ -415,7 +414,22 @@ We compare against the window-start a tail-following window would have."
               show-trailing-whitespace nil
               cursor-type nil            ; agentty draws its own caret cell
               global-hl-line-mode nil)
-  (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
+  ;; NOTE: we deliberately do NOT face-remap `default'.  Remapping the default
+  ;; BACKGROUND makes the window's fill differ from the frame's, which defeats
+  ;; Emacs's fast scrolling path -- the window is repainted wholesale on every
+  ;; scroll, which is exactly the "why does it blink when I scroll, a normal
+  ;; buffer doesn't" symptom.  agentty already paints its own colours per cell;
+  ;; it does not need us to tint the canvas.
+
+  ;; Scroll like a terminal: never recenter (that repaints the whole window),
+  ;; and do not chase point horizontally.
+  (setq-local scroll-conservatively 101
+              scroll-margin 0
+              scroll-step 1
+              auto-window-vscroll nil
+              auto-hscroll-mode nil
+              fast-but-imprecise-scrolling t
+              redisplay-skip-fontification-on-input t)
   (buffer-disable-undo)
   (setq-local vertical-scroll-bar 'right)
   (agentty-grid--apply-scroll-bars)
