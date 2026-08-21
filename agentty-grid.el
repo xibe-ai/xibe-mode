@@ -4,24 +4,20 @@
 ;;; Commentary:
 ;; A vterm-free backend for the agentty dock.  agentty, launched with
 ;; AGENTTY_HOST=emacs, emits BINARY GRID FRAMES (maya::RenderBackend::Grid)
-;; instead of ANSI: an APC-wrapped stream of cell runs + a style table.  The
-;; companion dynamic module `agentty-grid.so' owns the pty and the hot decode
-;; loop; it hands us, on each poll, an INCREMENTAL snapshot:
+;; instead of ANSI: an APC-wrapped stream of cell runs + a style table.
+;;
+;; Emacs owns the process (make-process + a filter); the C module
+;; `agentty-grid.so' is a pure DECODER.  On every output chunk the filter feeds
+;; raw bytes to the decoder, which returns an INCREMENTAL snapshot:
 ;;
 ;;   [COLS ROWS CUR-ROW CUR-COL CUR-VIS FULL LIVE-ROWS SCROLL-ROWS]
 ;;
-;; LIVE-ROWS is a vector of [ROWNUM TEXT RUNS] triples for the rows that
-;; changed since the last poll (the live viewport); SCROLL-ROWS is a vector of
-;; [TEXT RUNS] pairs for rows the app just committed to history (scrollback).
-;; RUNS are row-local (BEG END FG BG ATTRS): FG/BG are nil | int (0-15 named,
-;; 16-271 = 256-index+256) | "#rrggbb"; ATTRS is a bitmask.
-;;
-;; The buffer has two regions: a FROZEN SCROLLBACK PREFIX (committed history,
-;; appended-to and never rewritten) and the LIVE VIEWPORT below it (rewritten
-;; in place each poll).  A marker separates them.  Scrolled-off turns land in
-;; the frozen prefix, so Emacs's own window gives real scrollback (C-v/M-v,
-;; isearch, copy) -- and it's fast because only damaged rows are touched.
-;; vterm remains the fallback in agentty-agent.el when the module can't build.
+;; LIVE-ROWS is a vector of [ROWNUM TEXT RUNS] triples for rows that changed;
+;; SCROLL-ROWS is [TEXT RUNS] pairs for rows committed to history.  RUNS are
+;; row-local (BEG END FG BG ATTRS).  The buffer keeps a FROZEN SCROLLBACK
+;; PREFIX + a LIVE VIEWPORT (separated by a marker), and only DAMAGED rows are
+;; rewritten — and only when their text actually changed — so there's no
+;; flicker.
 
 ;;; Code:
 
@@ -30,12 +26,6 @@
 (defgroup agentty-grid nil
   "Native grid renderer for the agentty dock."
   :group 'agentty)
-
-(defcustom agentty-grid-poll-interval 0.03
-  "Seconds between pty drains while the agent buffer is displayed.
-~33 Hz.  The C module coalesces frames, so a poll that finds nothing new
-returns nil cheaply and paints nothing."
-  :type 'number :group 'agentty-grid)
 
 (defvar agentty-grid--module-loaded nil)
 
@@ -48,10 +38,8 @@ returns nil cheaply and paints nothing."
         (file-name-directory (locate-library "agentty-grid.el")))
       (ignore-errors
         (file-name-directory (locate-library "agentty-grid"))))
-  "Directory this file was loaded from.  Captured at load time so the compiled
-module (`agentty-grid.so') is found regardless of the running Emacs's
-`default-directory' (which is where the bug was: a require'd file has nil
-`load-file-name', so the old path fell through to a wrong cwd).")
+  "Directory this file was loaded from (captured at load time so the compiled
+module is found regardless of the running Emacs's `default-directory').")
 
 (defun agentty-grid--module-path ()
   "Absolute path to the compiled grid module, or nil if not built."
@@ -73,29 +61,22 @@ module (`agentty-grid.so') is found regardless of the running Emacs's
                (error
                 (message "agentty-grid: module load failed: %s" err)
                 nil))))
-       (fboundp 'agentty-grid--spawn)))
+       (fboundp 'agentty-grid--new)))
 
-(declare-function agentty-grid--spawn "agentty-grid.so")
-(declare-function agentty-grid--poll "agentty-grid.so")
-(declare-function agentty-grid--send "agentty-grid.so")
-(declare-function agentty-grid--resize "agentty-grid.so")
-(declare-function agentty-grid--alive-p "agentty-grid.so")
-(declare-function agentty-grid--kill "agentty-grid.so")
 (declare-function agentty-grid--new "agentty-grid.so")
 (declare-function agentty-grid--feed "agentty-grid.so")
 (declare-function agentty-grid--free "agentty-grid.so")
+(declare-function agentty-grid--resize "agentty-grid.so")
 
 ;;;; per-buffer state ----------------------------------------------------------
 
 (defvar-local agentty-grid--handle nil "Decoder session handle from the module.")
+(defvar-local agentty-grid--proc nil "The Emacs process running agentty.")
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
 (defvar-local agentty-grid--live-start nil
   "Marker at the first char of the live viewport.  Everything BEFORE it is
-frozen scrollback (committed history, never rewritten); the live grid is
-rewritten in place from here down.")
-(defvar-local agentty-grid--follow nil
-  "Optional (funcall FN PAYLOAD) hook for OSC-style follow-along.")
+frozen scrollback; the live grid is rewritten in place from here down.")
 
 ;;;; face construction ---------------------------------------------------------
 
@@ -151,11 +132,7 @@ rewritten in place from here down.")
           face))))
 
 (defun agentty-grid--apply-runs (bol line-end runs)
-  "Apply RUNS (row-local BEG END FG BG ATTRS) to the line at [BOL LINE-END).
-Only explicit run colours are applied — unstyled cells keep the buffer's own
-`default' face.  Colours are PREPENDED (append=nil) so they take priority over
-any inherited face (a theme's `default' foreground must not override them,
-which is exactly what made grid text render invisible under a custom theme)."
+  "Apply RUNS (row-local BEG END FG BG ATTRS) to the line at [BOL LINE-END)."
   (cl-loop for run across runs do
            (let ((beg (nth 0 run)) (end (nth 1 run))
                  (fg (nth 2 run)) (bg (nth 3 run)) (attrs (nth 4 run)))
@@ -165,43 +142,43 @@ which is exactly what made grid text render invisible under a custom theme)."
               (agentty-grid--face fg bg attrs) nil))))
 
 ;;;; painting ------------------------------------------------------------------
+;;
+;; Flicker-free strategy: NEVER erase the buffer.  Grow/shrink the live region
+;; by adding/removing only the delta lines at its end, and rewrite a line ONLY
+;; when its text differs from what's already there.  No forced redisplay — the
+;; filter mutates the buffer and Emacs's own redisplay coalesces the paints.
 
-(defun agentty-grid--reset-live (rows cols)
-  "(Re)build the live region: ROWS blank lines of COLS, starting at the marker.
-Everything before `agentty-grid--live-start' (frozen scrollback) is preserved."
-  (let ((inhibit-read-only t)
-        (inhibit-modification-hooks t)
-        (blank (make-string cols ?\s))
-        (start (if agentty-grid--live-start
-                   (marker-position agentty-grid--live-start)
-                 (point-min))))
-    (delete-region start (point-max))
-    (goto-char start)
-    (unless agentty-grid--live-start
-      (setq agentty-grid--live-start (copy-marker start nil)))
-    (set-marker agentty-grid--live-start start)
-    (set-marker-insertion-type agentty-grid--live-start nil)
-    (dotimes (i rows)
-      (insert blank)
-      (when (< (1+ i) rows) (insert "\n")))))
-
-(defun agentty-grid--live-count ()
-  "Number of lines in the live region (from the marker to point-max)."
-  (if agentty-grid--live-start
-      (1+ (count-lines (marker-position agentty-grid--live-start) (point-max)))
-    0))
+(defun agentty-grid--ensure-live (rows cols)
+  "Ensure the live region holds exactly ROWS lines of width COLS, in place.
+Creates the marker on first call; grows by appending blank lines and shrinks by
+deleting trailing lines — never a wholesale erase (which flickers)."
+  (unless agentty-grid--live-start
+    (let ((inhibit-read-only t) (inhibit-modification-hooks t))
+      (goto-char (point-max))
+      (setq agentty-grid--live-start (copy-marker (point) nil))
+      (set-marker-insertion-type agentty-grid--live-start nil)))
+  (let* ((inhibit-read-only t)
+         (inhibit-modification-hooks t)
+         (base (marker-position agentty-grid--live-start))
+         (have (1+ (count-lines base (point-max))))
+         (blank (make-string cols ?\s)))
+    (cond
+     ((< have rows)                      ; grow: append blank lines
+      (goto-char (point-max))
+      (dotimes (_ (- rows have))
+        (insert "\n" blank)))
+     ((> have rows)                      ; shrink: drop trailing lines
+      (goto-char base)
+      (forward-line rows)
+      (when (> (point) base)
+        (delete-region (max base (1- (point))) (point-max)))))))
 
 (defun agentty-grid--append-scrollback (scroll)
-  "Append committed SCROLL rows ([TEXT RUNS] pairs) to the frozen prefix.
-Inserts them just before the live-region marker so they become permanent
-history above the live viewport."
+  "Append committed SCROLL rows ([TEXT RUNS] pairs) before the live marker."
   (when (and agentty-grid--live-start (> (length scroll) 0))
-    (let ((inhibit-read-only t)
-          (inhibit-modification-hooks t))
+    (let ((inhibit-read-only t) (inhibit-modification-hooks t))
       (save-excursion
         (goto-char (marker-position agentty-grid--live-start))
-        ;; insert scrollback lines BEFORE the marker (insertion-type nil keeps
-        ;; the marker advancing past them, so it stays at the live region).
         (cl-loop for pair across scroll do
                  (let ((text (aref pair 0))
                        (runs (aref pair 1))
@@ -210,26 +187,24 @@ history above the live viewport."
                    (agentty-grid--apply-runs bol (1- (point)) runs)))))))
 
 (defun agentty-grid--paint (snap)
-  "Apply one incremental SNAPSHOT to the current buffer.
+  "Apply one incremental SNAPSHOT to the current buffer without flicker.
 SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
   (let* ((cols   (aref snap 0))
          (rows   (aref snap 1))
          (crow   (aref snap 2))
          (ccol   (aref snap 3))
          (cvis   (aref snap 4))
-         (full   (aref snap 5))
          (live   (aref snap 6))
          (scroll (aref snap 7))
          (inhibit-read-only t)
          (inhibit-modification-hooks t))
     (setq agentty-grid--cols cols agentty-grid--rows rows)
-    ;; 1. Scrollback first: committed rows join the frozen prefix.
+    ;; 1. Committed rows join the frozen prefix (above the marker).
     (agentty-grid--append-scrollback scroll)
-    ;; 2. Reshape the live region on a full frame or a row-count change.
-    (when (or full (null agentty-grid--live-start)
-              (/= (agentty-grid--live-count) rows))
-      (agentty-grid--reset-live rows cols))
-    ;; 3. Rewrite only the dirty live rows (relative to the marker).
+    ;; 2. Match the live region's line count to ROWS, in place (no erase).
+    (agentty-grid--ensure-live rows cols)
+    ;; 3. Rewrite each dirty live row — but ONLY if its text changed, so an
+    ;;    unchanged row is never touched (no flicker, cheap).
     (let ((base (marker-position agentty-grid--live-start)))
       (cl-loop for entry across live do
                (let ((rownum (aref entry 0))
@@ -237,43 +212,40 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
                      (runs   (aref entry 2)))
                  (goto-char base)
                  (when (zerop (forward-line rownum))
-                   (let ((bol (point)) (eol (line-end-position)))
-                     (delete-region bol eol)
-                     (goto-char bol)
-                     (insert text)
-                     (agentty-grid--apply-runs bol (point) runs)))))
-      ;; 4. Cursor at CROW/CCOL within the live region.
+                   (let* ((bol (point)) (eol (line-end-position))
+                          (old (buffer-substring-no-properties bol eol)))
+                     (unless (string= old text)
+                       (delete-region bol eol)
+                       (goto-char bol)
+                       (insert text))
+                     ;; refresh faces on the row (cheap; cached)
+                     (agentty-grid--apply-runs bol (line-end-position) runs)))))
+      ;; 4. Cursor position within the live region.
       (goto-char base)
       (when (zerop (forward-line crow))
         (forward-char (min ccol (max 0 (- (line-end-position) (point)))))
-        (setq cursor-type (if (zerop cvis) nil 'box))))
-    ;; 5. Display: anchor every window showing this buffer to the top so the
-    ;;    whole grid is visible.  force flag nil (not t) so the anchor always
-    ;;    takes; force-window-update flags the window dirty from the timer.
-    (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (set-window-start win (point-min))
-      (force-window-update win))))
+        (setq cursor-type (if (zerop cvis) nil 'box))
+        ;; keep every window's point on the cursor without forcing a redisplay
+        (let ((pt (point)))
+          (dolist (win (get-buffer-window-list (current-buffer) nil t))
+            (set-window-point win pt)))))))
 
 (defvar agentty-grid--trace nil
-  "When non-nil, append a diagnostic line per tick/paint to this file path.")
+  "When non-nil, append a diagnostic line per paint to this file path.")
 
 (defun agentty-grid--log (fmt &rest args)
   (when agentty-grid--trace
-    (let ((line (concat (format-time-string "%H:%M:%S.%3N ")
-                        (apply #'format fmt args) "\n")))
-      (write-region line nil agentty-grid--trace t 'silent))))
+    (write-region (concat (format-time-string "%H:%M:%S.%3N ")
+                          (apply #'format fmt args) "\n")
+                  nil agentty-grid--trace t 'silent)))
 
 ;;;; input ---------------------------------------------------------------------
-
-(defvar-local agentty-grid--proc nil
-  "The Emacs process object running agentty (owns the pty).")
 
 (defun agentty-grid--send-key ()
   "Translate this command's key event to bytes and send to the process."
   (interactive)
   (when (process-live-p agentty-grid--proc)
-    (let* ((keys (this-command-keys-vector))
-           (s (agentty-grid--keys->bytes keys)))
+    (let ((s (agentty-grid--keys->bytes (this-command-keys-vector)))) 
       (when (and s (> (length s) 0))
         (process-send-string agentty-grid--proc s)))))
 
@@ -284,13 +256,8 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
              (setq out (concat out (agentty-grid--key->bytes k))))
     out))
 
-(defun agentty-grid--char->string (c)
-  "Return a 1-char string for C, or nil if C isn't a valid character."
-  (and (characterp c) (string c)))
-
 (defun agentty-grid--key->bytes (k)
-  "Encode a single key event K to terminal bytes.  Never throws: any key that
-isn't a plain character or a known special key encodes to the empty string."
+  "Encode a single key event K to terminal bytes.  Never throws."
   (cond
    ((integerp k)
     (let* ((mods (event-modifiers k))
@@ -299,9 +266,7 @@ isn't a plain character or a known special key encodes to the empty string."
        ((and (memq 'control mods) (integerp basic) (<= ?a basic ?z))
         (string (- basic ?a -1)))
        ((and (memq 'control mods) (eq basic ?\ )) (string 0))
-       ((and (memq 'meta mods) (characterp basic))
-        (concat "\e" (string basic)))
-       ;; a bare character (no modifiers, or shift only) -> itself
+       ((and (memq 'meta mods) (characterp basic)) (concat "\e" (string basic)))
        ((characterp k) (string k))
        ((characterp basic) (string basic))
        (t ""))))
@@ -348,15 +313,11 @@ isn't a plain character or a known special key encodes to the empty string."
               buffer-read-only t
               cursor-in-non-selected-windows nil
               show-trailing-whitespace nil
-              global-hl-line-mode nil
-              ;; the grid draws its own cells edge-to-edge; kill line-wrap glyphs
-              ;; and any hl-line/whitespace overlays that would fight it.
-              line-move-visual nil)
-  ;; Pin a stable dark background + light default foreground for THIS buffer,
-  ;; independent of the user's theme.  agentty's grid sends explicit colours for
-  ;; styled cells, but unstyled cells inherit the buffer `default' — under a
-  ;; light or oddly-tinted theme that made text render invisible.  A buffer-
-  ;; local face remap fixes the canvas without touching the global theme.
+              line-move-visual nil
+              ;; don't let hl-line/blink flicker the canvas
+              global-hl-line-mode nil)
+  ;; Stable dark canvas independent of the user's theme (unstyled cells inherit
+  ;; the buffer default; a light/tinted theme would wash them out).
   (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
   (buffer-disable-undo)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
@@ -385,7 +346,6 @@ isn't a plain character or a known special key encodes to the empty string."
                  (or (/= cols agentty-grid--cols) (/= rows agentty-grid--rows)))
         (setq agentty-grid--cols cols agentty-grid--rows rows)
         (when (process-live-p agentty-grid--proc)
-          ;; set-process-window-size sends SIGWINCH; agentty re-renders.
           (ignore-errors (set-process-window-size agentty-grid--proc rows cols)))
         (when agentty-grid--handle
           (ignore-errors (agentty-grid--resize agentty-grid--handle cols rows)))))))
@@ -394,21 +354,18 @@ isn't a plain character or a known special key encodes to the empty string."
 
 (defun agentty-grid--filter (proc bytes)
   "Process filter: feed agentty's raw BYTES to the decoder and paint.
-Called by Emacs automatically whenever PROC produces output — fully
-event-driven, no polling timer.  BYTES is a unibyte string of raw pty output."
+Event-driven — Emacs calls this on every output chunk.  No forced redisplay:
+we only mutate the buffer, and Emacs's own redisplay coalesces the paints
+(forcing a redisplay per chunk is what caused the flicker)."
   (let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (condition-case err
             (when agentty-grid--handle
-              ;; Answer a DSR cursor-position query (ESC[6n) agentty sends at
-              ;; startup; without a reply it stalls ~150ms each time.
               (when (string-match-p "\e\\[6n" bytes)
                 (process-send-string proc "\e[1;1R"))
               (let ((snap (agentty-grid--feed agentty-grid--handle bytes)))
-                (when snap
-                  (agentty-grid--paint snap)
-                  (when (get-buffer-window buf t) (redisplay)))))
+                (when snap (agentty-grid--paint snap))))
           (error (agentty-grid--log "filter ERROR: %S" err)))))))
 
 (defun agentty-grid--sentinel (proc _event)
@@ -422,11 +379,7 @@ event-driven, no polling timer.  BYTES is a unibyte string of raw pty output."
             (insert "\n[agentty exited]\n")))))))
 
 (defun agentty-grid-spawn (buf program args cwd win)
-  "Run agentty in BUF via make-process (pty) + a grid-decoding filter.
-PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir.
-This is event-driven: Emacs owns the pty and calls our filter on every chunk
-of output — no polling timer, so frames are never missed and nothing can
-freeze the render."
+  "Run agentty in BUF via make-process (pty) + a grid-decoding filter."
   (with-current-buffer buf
     (agentty-grid-mode)
     (let* ((cols (max 20 (window-body-width win)))
@@ -437,12 +390,9 @@ freeze the render."
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--live-start nil)
-      ;; Draw an initial blank canvas so the buffer isn't empty before frame 1.
-      (agentty-grid--reset-live rows cols)
-      (let* ((process-connection-type t)   ; force a PTY (job control + TUI)
+      (let* ((process-connection-type t)
              (default-directory (or (and cwd (file-name-as-directory cwd))
                                     default-directory))
-             ;; AGENTTY_HOST=emacs makes agentty emit binary grid frames.
              (process-environment
               (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color")
                       process-environment))
@@ -451,23 +401,15 @@ freeze the render."
                     :buffer buf
                     :command (cons program args)
                     :connection-type 'pty
-                    ;; BINARY coding, NOT raw-text: agentty's grid frames are
-                    ;; arbitrary bytes (u16 lengths, style table, cells with
-                    ;; high bytes).  raw-text runs string-to-multibyte on output
-                    ;; and mis-decodes those bytes; binary/no-conversion keeps
-                    ;; the unibyte stream intact so the decoder sees real bytes.
-                    :coding 'binary
+                    :coding 'binary        ; raw bytes; raw-text corrupts frames
                     :noquery t
                     :filter #'agentty-grid--filter
                     :sentinel #'agentty-grid--sentinel)))
         (setq agentty-grid--proc proc)
         (set-process-query-on-exit-flag proc nil)
-        ;; belt-and-braces: force both directions to binary
         (set-process-coding-system proc 'binary 'binary)
-        ;; size the pty to the window (SIGWINCH triggers agentty's first render)
         (ignore-errors (set-process-window-size proc rows cols)))
-      (agentty-grid--log "spawn: prog=%s %dx%d handle=%s proc=%s"
-                         program cols rows h agentty-grid--proc)
+      (agentty-grid--log "spawn: prog=%s %dx%d handle=%s" program cols rows h)
       buf)))
 
 (defun agentty-grid-send-string (buf string)
