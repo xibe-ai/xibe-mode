@@ -53,6 +53,28 @@ and cleared by the renderer.")
 (defvar-local agentty-grid--pending nil "Timer for the coalesced repaint.")
 (defvar-local agentty-grid--changed nil "Non-nil when a frame touched the grid.")
 
+(defvar-local agentty-grid--user-scrolling nil
+  "Non-nil for a short window after the user scrolls.
+While set, the renderer will not reposition any window: a scrollbar drag or
+wheel burst moves `window-start' continuously, and snapping it back between
+movements is what made scrolling feel laggy and then stick.")
+
+(defvar-local agentty-grid--scroll-timer nil
+  "Timer that clears `agentty-grid--user-scrolling'.")
+
+(defun agentty-grid--note-scroll (&rest _)
+  "Mark the buffer as being actively scrolled by the user."
+  (setq agentty-grid--user-scrolling t)
+  (when agentty-grid--scroll-timer (cancel-timer agentty-grid--scroll-timer))
+  (setq agentty-grid--scroll-timer
+        (run-with-timer 0.4 nil
+                        (let ((buf (current-buffer)))
+                          (lambda ()
+                            (when (buffer-live-p buf)
+                              (with-current-buffer buf
+                                (setq agentty-grid--user-scrolling nil
+                                      agentty-grid--scroll-timer nil))))))))
+
 ;;;; faces ---------------------------------------------------------------------
 
 (defvar agentty-grid--face-cache (make-hash-table :test 'equal))
@@ -360,14 +382,28 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
               ;; end rather than calling `recenter', which needs a redisplay to
               ;; know the layout and silently did nothing while we were still
               ;; inside the atomic (inhibit-redisplay) paint.
-              (let ((h (window-body-height win)))
-                (set-window-point win (point-max))
-                (save-excursion
-                  (goto-char (point-max))
-                  (forward-line (- (1- h)))
-                  (set-window-start win (point) t)))
-            (set-window-point win (min pt (point-max)))
-            (set-window-start win (min start (point-max)) t))))))))
+              (let* ((h (window-body-height win))
+                     (want (save-excursion
+                             (goto-char (point-max))
+                             (forward-line (- (1- h)))
+                             (point))))
+                ;; Only touch the window when it is actually out of position:
+                ;; re-setting window-start every frame fights the user's
+                ;; in-progress scrollbar drag (it snapped the view back ~60x a
+                ;; second, which felt laggy and then "stuck").
+                (unless (eq (window-point win) (point-max))
+                  (set-window-point win (point-max)))
+                (unless (eq (window-start win) want)
+                  (set-window-start win want t)))
+            ;; Scrolled-up window: restore ONLY if the paint disturbed it, and
+            ;; NEVER while the user is actively scrolling.  During a scrollbar
+            ;; drag or a wheel burst the user legitimately moves window-start
+            ;; every few milliseconds; treating that as "disturbed" and snapping
+            ;; it back is what made the scrollbar feel laggy and then stick.
+            (unless (or agentty-grid--user-scrolling
+                        (eq (window-start win) start))
+              (set-window-start win (min start (point-max)) t)
+              (set-window-point win (min pt (point-max)))))))))))
 
 (defun agentty-grid--face-row (bol y)
   "Apply face spans for grid row Y to the buffer line starting at BOL."
@@ -504,6 +540,19 @@ own call then triggers) churned the layout and corrupted the display."
           (ignore-errors
             (set-window-scroll-bars win nil 'right nil nil t)))))))
 
+(defun agentty-grid--maybe-note-scroll ()
+  "If this command scrolls, mark the buffer as actively scrolled."
+  (when (memq this-command
+              '(mwheel-scroll mouse-wheel-text-scale
+                scroll-up-command scroll-down-command
+                scroll-up scroll-down
+                scroll-bar-drag scroll-bar-toolkit-scroll
+                scroll-bar-scroll-up scroll-bar-scroll-down
+                mouse-drag-vertical-scroll-bar
+                beginning-of-buffer end-of-buffer
+                pixel-scroll-precision))
+    (agentty-grid--note-scroll)))
+
 (define-derived-mode agentty-grid-mode special-mode "agentty:grid"
   "Major mode for an agentty session rendered from binary grid frames."
   (setq-local truncate-lines t
@@ -513,6 +562,9 @@ own call then triggers) churned the layout and corrupted the display."
               cursor-type nil          ; agentty draws its own caret cell
               global-hl-line-mode nil)
   (setq agentty-grid--styles (make-hash-table :test 'eq))
+  ;; Any scroll (wheel, scrollbar drag, C-v/M-v) marks the buffer as actively
+  ;; scrolling so the renderer stops repositioning windows for a moment.
+  (add-hook 'pre-command-hook #'agentty-grid--maybe-note-scroll nil t)
   ;; Stable dark canvas regardless of the user's theme.
   (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
   (buffer-disable-undo)
