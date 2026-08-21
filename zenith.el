@@ -33,6 +33,7 @@
 ;;; Code:
 
 (require 'zenith-workspace)
+(require 'zenith-install)
 (require 'zenith-layout)
 (require 'zenith-explorer)
 (require 'zenith-agent)

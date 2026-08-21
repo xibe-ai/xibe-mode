@@ -27,8 +27,31 @@ Agent dock alone.
 ## Requirements
 
 - Emacs 29.1+
-- [`agentty`](https://github.com/1ay1/agentty) on your `PATH`
 - [`vterm`](https://github.com/akermu/emacs-libvterm) (only for the Agent dock)
+
+You do **not** need `agentty` on your `PATH` — Zenith installs and manages its
+own pinned agentty binary (see below).
+
+## The agentty binary is self-managed
+
+Zenith is self-contained. On first use of the Agent dock it downloads its own
+pinned agentty binary from agentty's GitHub releases, verifies it against the
+release `SHA256SUMS`, makes it executable, and caches it under
+`~/.emacs.d/zenith/bin/`. Nothing to install by hand, no `PATH` dependency.
+
+- `M-x zenith-install-agentty` — install now (also offered automatically the
+  first time you open the agent).
+- `M-x zenith-agentty-update` — re-download after bumping
+  `zenith-agentty-version`.
+- `M-x zenith-which-agentty` — report which agentty will run.
+
+Resolution order: an explicit `zenith-agentty-program` you set › Zenith's
+managed binary › `agentty` already on your `PATH`.
+
+```elisp
+(setq zenith-agentty-version "0.3.0")             ; pinned, reproducible
+;; (setq zenith-agentty-program "/usr/bin/agentty") ; or point at your own
+```
 
 ## Install
 
@@ -85,6 +108,7 @@ Zenith just wraps Emacs around it.
 |-----------------------|-------------------------------------------------|
 | `zenith.el`           | Entry point, `zenith-mode`, wiring              |
 | `zenith-workspace.el` | Project/workspace root (single source of truth) |
+| `zenith-install.el`   | Downloads + verifies + manages agentty binary   |
 | `zenith-layout.el`    | The 3-dock side-window engine + toggles         |
 | `zenith-explorer.el`  | File-tree sidebar                               |
 | `zenith-agent.el`     | agentty in vterm + OSC 5379 follow-along        |

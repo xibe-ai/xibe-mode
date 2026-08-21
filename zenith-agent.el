@@ -16,9 +16,15 @@
 
 (require 'zenith-workspace)
 (require 'zenith-layout)
+(require 'zenith-install)
 
-(defcustom zenith-agentty-program "agentty"
-  "The agentty executable for the agent dock." :type 'string :group 'zenith)
+(defcustom zenith-agentty-program nil
+  "agentty executable for the agent dock.
+When nil (the default), Zenith uses its own MANAGED binary (see
+`zenith-install-agentty'), installing it on first use.  Set to an absolute
+path or a program name to override."
+  :type '(choice (const :tag "Managed (auto-install)" nil) string)
+  :group 'zenith)
 (defcustom zenith-agentty-args nil
   "Extra CLI args passed to agentty (e.g. '(\"-m\" \"...\"))."
   :type '(repeat string) :group 'zenith)
@@ -81,6 +87,24 @@
 
 ;;;; process -------------------------------------------------------------------
 
+(defun zenith-agent--program ()
+  "Resolve the agentty executable to run.
+Order: an explicit `zenith-agentty-program' > Zenith's managed binary >
+`agentty' on PATH.  When none is available, offer to install the managed
+binary.  Signals if the user declines and nothing is on PATH."
+  (or (and zenith-agentty-program
+           (or (executable-find zenith-agentty-program)
+               (and (file-executable-p zenith-agentty-program)
+                    zenith-agentty-program)))
+      (zenith-agentty-installed-p)
+      (executable-find "agentty")
+      (if (y-or-n-p
+           (format "Zenith needs agentty %s. Download it now (~a few MB)? "
+                   zenith-agentty-version))
+          (zenith-install-agentty)
+        (user-error
+         "Zenith: no agentty (run M-x zenith-install-agentty or set zenith-agentty-program)"))))
+
 (defun zenith-agent--live-p ()
   (let ((buf (get-buffer zenith-agent-buffer-name)))
     (and buf (get-buffer-process buf) t)))
@@ -94,8 +118,9 @@
         buf
       (let* ((root (zenith-workspace-ensure))
              (default-directory root)
+             (program (zenith-agent--program))
              (cmd (string-join
-                   (cons (shell-quote-argument zenith-agentty-program)
+                   (cons (shell-quote-argument program)
                          (append (list "-w" (shell-quote-argument
                                              (directory-file-name root)))
                                  (mapcar #'shell-quote-argument

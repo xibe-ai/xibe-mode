@@ -9,6 +9,7 @@
 ;;; Code:
 
 (require 'zenith-workspace)
+(require 'zenith-install)
 (require 'project)
 (require 'subr-x)
 
@@ -56,6 +57,8 @@
     ("Toggle Explorer"              . zenith-explorer-toggle)
     ("Toggle Agent"                 . zenith-agent-toggle)
     ("Agent: restart"               . zenith-agent-restart)
+    ("Agent: install/update binary" . zenith-agentty-update)
+    ("Agent: which agentty"         . zenith-which-agentty)
     ("Agent: send region"           . zenith-agent-send-region)
     ("Agent: send definition"       . zenith-agent-send-defun)
     ("Agent: reference this file"   . zenith-agent-send-buffer)
