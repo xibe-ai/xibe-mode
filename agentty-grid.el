@@ -66,28 +66,6 @@ work for no visible benefit."
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
 (defvar-local agentty-grid--queued nil
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
-(defvar agentty-grid--scroll-latch 0
-  "`float-time' of the most recent user scroll anywhere in Emacs.
-GLOBAL, not buffer-local: wheel scrolling follows the MOUSE
-(`mouse-wheel-follow-mouse'), so the scrolled window is routinely NOT
-the selected one — a buffer-local hook in the panel's buffer never
-fires when the user wheels over the panel while editing elsewhere,
-which left the latch unset and the tail-follow fighting (and beating)
-the wheel.  A global stamp costs nothing and is always right.")
-
-(defun agentty-grid--note-scroll ()
-  "Record user scrolls (GLOBAL `pre-command-hook').
-Matches any command named *scroll* (mwheel-scroll,
-pixel-scroll-precision, scroll-bar-toolkit-scroll, scroll-up-command,
-…) and, belt-and-braces, any wheel/touch input event regardless of
-what command it dispatched to."
-  (when (or (and (symbolp this-command) this-command
-                 (string-match-p "scroll" (symbol-name this-command)))
-            (and (consp last-input-event)
-                 (memq (event-basic-type last-input-event)
-                       '(wheel-up wheel-down wheel-left wheel-right
-                         mouse-4 mouse-5 touch-end touch-update))))
-    (setq agentty-grid--scroll-latch (float-time))))
 (defvar-local agentty-grid--stat-chunks 0 "PTY chunks received.")
 (defvar-local agentty-grid--stat-ops 0 "Ops decoded.")
 (defvar-local agentty-grid--stat-last 0 "float-time of last PTY chunk.")
@@ -105,16 +83,6 @@ they stopped, the app's render loop went quiet."
            (length agentty-grid--queued)
            (if agentty-grid--pending "armed" "idle")))
 
-(defconst agentty-grid--scroll-grace 0.8
-  "Seconds after a user scroll during which replay must not move the view.
-Wheel scrolling — especially `pixel-scroll-precision-mode' — animates a few
-pixels per notch over ~100ms; the 16ms tail-follow would re-snap the view to
-the bottom mid-gesture and the wheel would appear dead.  The latch lets the
-gesture win; follow resumes once the user has been still.")
-
-(defun agentty-grid--latched-p ()
-  "Non-nil while a user scroll gesture should own the view."
-  (< (- (float-time) agentty-grid--scroll-latch) agentty-grid--scroll-grace))
 
 ;;;; faces ---------------------------------------------------------------------
 
@@ -332,102 +300,41 @@ boundary stays anchored to text that will never change again."
 
 (defun agentty-grid--apply-chunks (chunks)
   "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
-All queued chunks replay under a single inhibit-redisplay window and a
-single view-fixup pass — one redisplay for the whole coalesced batch.
-Windows at the tail keep following the tail; windows the user scrolled
-UP get their view pinned: replay moves buffer point into the live
-region (every patch is a goto-char), and for the selected window
-redisplay scrolls to keep point visible — without pinning, every frame
-yanks a scrolled-up user back to the bottom."
-  (let ((inhibit-read-only t)
-        (inhibit-modification-hooks t)
-        (views (mapcar (lambda (w)
-                         (list w (agentty-grid--at-tail-p w)
-                               (copy-marker (window-start w))
-                               (copy-marker (window-point w))))
-                       (get-buffer-window-list (current-buffer) nil t))))
+No scroll management: the buffer is simply filled and Emacs owns the
+view.  `window-point-insertion-type' t (set in the mode) makes any
+window whose point is at the end follow output natively — the marker
+rides insertions; a window scrolled into history has its point up in
+history and is left completely alone, so gestures are never fought.
+The single fixup below re-engages follow for a window that is LOOKING
+at the end (bottom visible) but whose point stopped shy of point-max
+(wheel scrolls park point on the last visible line, not at the end)."
+  (let* ((inhibit-read-only t)
+         (inhibit-modification-hooks t)
+         (old-max (point-max))
+         (tails (cl-remove-if-not
+                 (lambda (w)
+                   (and (zerop (window-vscroll w)) ; never touch mid pixel-anim
+                        (pos-visible-in-window-p old-max w)))
+                 (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
-      ;; save-excursion: replay must NEVER move buffer point.  Point is the
-      ;; selected window's scroll target; if patches leave it in the live
-      ;; region, redisplay drags the view there.  With point untouched, a
-      ;; user browsing history needs no fixup at all — their point is where
-      ;; they left it and the view has no reason to move.
+      ;; save-excursion: patches must never move buffer point — point is
+      ;; the selected window's scroll target.
       (save-excursion
         (dolist (ops chunks)
           (agentty-grid--replay ops))))
-    (dolist (v views)
-      (pcase-let ((`(,win ,tail ,start ,pt) v))
-        (when (window-live-p win)
-          (cond
-           ;; A wheel/scroll gesture is in flight (latch) or the window is
-           ;; mid pixel-scroll (partial-line vscroll): touch NOTHING.  Even
-           ;; set-window-point forces a window-state recompute that resets
-           ;; vscroll — cancelling pixel-scroll-precision's animation a few
-           ;; pixels in ("scrolls a little then stops").  Replay preserves
-           ;; point via save-excursion, so there is nothing to correct.
-           ((or (agentty-grid--latched-p)
-                (not (zerop (window-vscroll win))))
-            nil)
-           (tail
-            (set-window-point win (point-max))
-            (let ((want (agentty-grid--tail-start win)))
-              (unless (eq (window-start win) want)
-                (set-window-start win want t))))
-           (t
-            ;; Scrolled up into history, no gesture in flight.  With point
-            ;; preserved by save-excursion the view normally cannot drift;
-            ;; restore ONLY if it did (defensive) — an unconditional
-            ;; set-window-start would reset vscroll and fight the tail end
-            ;; of a pixel-scroll animation.
-            (unless (eq (window-start win) (marker-position start))
-              (set-window-start win (marker-position start) t)
-              (set-window-point win (marker-position pt))))))
-        (set-marker (nth 2 v) nil)
-        (set-marker (nth 3 v) nil)))))
-
-(defcustom agentty-grid-max-deferred-chunks 2000
-  "Cap on chunks deferred during a scroll gesture before forcing a flush.
-A flush mid-gesture is safe (the view-fixup is hands-off while latched);
-the cap only bounds memory if the app floods output while the user parks
-on the wheel."
-  :type 'integer :group 'agentty-grid)
+    (dolist (w tails)
+      (set-window-point w (point-max)))))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (setq agentty-grid--pending nil)
-      (cond
-       ;; GESTURE IN FLIGHT: do zero buffer work.  Replay + redisplay on
-       ;; the 16ms clock is exactly the load the wheel and the pixel-scroll
-       ;; animation timers contend with — the "scrolls but laggy and late"
-       ;; feel.  The user is looking at frozen history; the live region is
-       ;; off-screen below.  Keep accumulating (cheap list pushes in the
-       ;; filter) and re-check shortly; flush the whole backlog in ONE
-       ;; batch the moment the gesture goes quiet.
-       ((and (or (agentty-grid--latched-p)
-                 (cl-some (lambda (w) (not (zerop (window-vscroll w))))
-                          (get-buffer-window-list (current-buffer) nil t)))
-             (< (length agentty-grid--queued)
-                agentty-grid-max-deferred-chunks))
-        (setq agentty-grid--pending
-              (run-with-timer 0.2 nil #'agentty-grid--flush buf)))
-       (t
-        (let ((chunks (nreverse agentty-grid--queued)))
-          (setq agentty-grid--queued nil)
-          (condition-case err
-              (agentty-grid--apply-chunks chunks)
-            (error (message "agentty-grid replay: %S" err)))))))))
+      (let ((chunks (nreverse agentty-grid--queued)))
+        (setq agentty-grid--queued nil)
+        (condition-case err
+            (agentty-grid--apply-chunks chunks)
+          (error (message "agentty-grid replay: %S" err)))))))
 
-(defun agentty-grid--tail-start (win)
-  "Buffer position a tail-following WIN should start at."
-  (save-excursion
-    (goto-char (point-max))
-    (forward-line (- (1- (window-body-height win))))
-    (line-beginning-position)))
-
-(defun agentty-grid--at-tail-p (win)
-  "Non-nil if WIN is parked at (or below) the bottom of the buffer."
-  (>= (window-start win) (agentty-grid--tail-start win)))
 
 ;;;; OSC 5379 follow-along ------------------------------------------------------
 
@@ -556,11 +463,11 @@ on the wheel."
               fast-but-imprecise-scrolling t
               redisplay-skip-fontification-on-input t)
   (buffer-disable-undo)
-  ;; Wheel gestures must beat the tail-follow.  GLOBAL hook: wheel events
-  ;; follow the mouse, so they fire with an arbitrary buffer selected — a
-  ;; buffer-local hook misses exactly the common case (wheeling over the
-  ;; panel while editing in another window).
-  (add-hook 'pre-command-hook #'agentty-grid--note-scroll)
+  ;; NATIVE tail-follow: with insertion-type t, a window-point marker at
+  ;; the end advances THROUGH insertions — windows at the end follow output
+  ;; by Emacs's own machinery; windows scrolled into history have point up
+  ;; there and are never touched.  No latches, no timers, no view fixups.
+  (setq-local window-point-insertion-type t)
   (setq-local vertical-scroll-bar 'right)
   (agentty-grid--apply-scroll-bars)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
