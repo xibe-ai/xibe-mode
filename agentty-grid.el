@@ -382,7 +382,19 @@ at the end (bottom visible) but whose point stopped shy of point-max
       ;; windows, including the selected one, are re-parked below.)
       (save-excursion
         (dolist (ops chunks)
-          (agentty-grid--replay ops))))
+          (agentty-grid--replay ops))
+        ;; TRIM the trailing blank pad.  The live surface is sized to full
+        ;; height, leaving blank rows below the last content (the status
+        ;; bar) — rendered as an ugly dead strip whenever the window shows
+        ;; the buffer end.  Deleting them is safe: --goto-line recreates
+        ;; missing rows on demand when a later frame patches them.
+        (goto-char (point-max))
+        (skip-chars-backward " \t\n")
+        (end-of-line)
+        (when (< (point) (point-max))
+          ;; keep exactly one trailing newline after the last content row
+          (let ((keep (min (point-max) (1+ (point)))))
+            (delete-region keep (point-max))))))
     (dolist (w tails)
       (set-window-point w (point-max))
       ;; HARD PIN (only while the wheel is quiet — never fight a gesture):
