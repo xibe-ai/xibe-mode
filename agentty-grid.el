@@ -263,9 +263,20 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
     (let* ((mods (event-modifiers k))
            (basic (event-basic-type k)))
       (cond
-       ((and (memq 'control mods) (integerp basic) (<= ?a basic ?z))
-        (string (- basic ?a -1)))
-       ((and (memq 'control mods) (eq basic ?\ )) (string 0))
+       ;; Control + a letter/punctuation -> the C0 control byte.  A terminal
+       ;; derives it as (upcase char) XOR 0x40, which maps @->NUL, A-Z->1-26,
+       ;; [->27 \\->28 ]->29 ^->30 _->31, and crucially C-/ -> 0x1F (same as
+       ;; C-_).  Handle the whole range, not just a-z, so C-/ (agentty model
+       ;; picker) sends 0x1F instead of a literal '/'.
+       ((and (memq 'control mods) (integerp basic))
+        (let* ((up (if (and (>= basic ?a) (<= basic ?z)) (- basic 32) basic))
+               (ctl (cond
+                     ((eq basic ?/) 31)          ; C-/ -> US (0x1F)
+                     ((and (>= up 64) (<= up 95)) (logand up #x1f))
+                     ((eq basic ?\ ) 0)          ; C-SPC handled below too
+                     (t nil))))
+          (if ctl (string ctl)
+            (if (characterp basic) (string basic) ""))))
        ((and (memq 'meta mods) (characterp basic)) (concat "\e" (string basic)))
        ((characterp k) (string k))
        ((characterp basic) (string basic))
