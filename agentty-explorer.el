@@ -185,17 +185,12 @@
          (name-col (+ (* 2 depth) 2))
          (label (propertize (concat name (if dirp "/" ""))
                             'face (agentty-explorer--face-for abs dirp))))
-    ;; mouse-face on chevron+label ONLY — the outer propertize below must
-    ;; NOT carry mouse-face: it spans the whole row INCLUDING the newline,
-    ;; and Emacs merges contiguous equal mouse-face regions — every row
-    ;; joined through its newline = the ENTIRE TREE lighting up as one
-    ;; hover zone.  A subtle dedicated face + hand pointer, not the loud
-    ;; default `highlight'.  follow-link makes single mouse-1 a click.
+    ;; hover feedback only — clicks are handled by our own bindings, so no
+    ;; follow-link translation is involved (one less moving part).
     (propertize (concat indent
                         (propertize (concat chevron label)
                                     'mouse-face 'agentty-explorer-hover
-                                    'pointer 'hand
-                                    'follow-link t)
+                                    'pointer 'hand)
                         "\n")
                 'agentty-path abs
                 'agentty-dir dirp
@@ -424,24 +419,54 @@
 
 ;;;; mode ----------------------------------------------------------------------
 
-(defun agentty-explorer-mouse-open (event)
-  "Open/toggle the entry under the mouse click EVENT."
+(defun agentty-explorer--event-path (event)
+  "Return (POS . WINDOW) for the row EVENT landed on, or nil."
+  (let* ((end (event-end event))
+         (win (posn-window end))
+         (pos (posn-point end)))
+    (when (and (windowp win) (number-or-marker-p pos))
+      (cons pos win))))
+
+(defun agentty-explorer-click (event)
+  "Zed-like click: files open on single click, directories fold.
+Event-driven — reads the CLICKED position from the event itself, never
+from wherever point happens to be.  Bound to click, drag (a click with
+a few pixels of hand movement arrives as drag-mouse-1 — the classic
+\"my clicks randomly do nothing\"), and double-click (which must be
+harmless for files and inert for dirs — the first click already
+folded; folding again would \"shake\")."
   (interactive "e")
-  (mouse-set-point event)
-  (agentty-explorer-open))
+  (when-let* ((hit (agentty-explorer--event-path event)))
+    (with-selected-window (cdr hit)
+      (goto-char (car hit))
+      (beginning-of-line)
+      (let ((abs (get-text-property (point) 'agentty-path))
+            (dirp (get-text-property (point) 'agentty-dir))
+            (double (memq (car-safe event) '(double-mouse-1 double-drag-mouse-1))))
+        (cond
+         ((null abs) nil)                       ; header/empty area
+         (dirp (unless double                   ; dirs: fold on single only
+                 (agentty-explorer--toggle-dir)))
+         (t (agentty-explorer-open)))))))       ; files: open (idempotent)
 
 (defvar agentty-explorer-mode-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "RET")   #'agentty-explorer-open)
     (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
-    ;; mouse-2 is what follow-link translates a single mouse-1 into; bind
-    ;; mouse-1 too for clicks on the indent area.  double-mouse-1 must be
-    ;; IGNORED: the single click already toggled — letting the double event
-    ;; toggle again collapses what the first click expanded (the "shake").
-    (define-key m [mouse-1]        #'agentty-explorer-mouse-open)
-    (define-key m [mouse-2]        #'agentty-explorer-mouse-open)
-    (define-key m [double-mouse-1] #'ignore)
+    ;; CLICKS, the Zed way, robust by construction:
+    ;; • down-mouse-1 → mouse-set-point: selects the dock + places point
+    ;;   ourselves, so mouse-drag-region never owns the gesture in here
+    ;;   (its drag tracking is what made clicks feel dead/erratic);
+    ;; • mouse-1 AND drag-mouse-1 → open: micro-movements during a click
+    ;;   deliver drag-mouse-1 — unbound, that was a silent no-op;
+    ;; • double-mouse-1 → same handler: harmless re-open for files,
+    ;;   inert for dirs (no fold-shake).
+    (define-key m [down-mouse-1]   #'mouse-set-point)
+    (define-key m [mouse-1]        #'agentty-explorer-click)
+    (define-key m [drag-mouse-1]   #'agentty-explorer-click)
+    (define-key m [double-mouse-1] #'agentty-explorer-click)
     (define-key m [triple-mouse-1] #'ignore)
+    (define-key m [mouse-2]        #'agentty-explorer-click)
     (define-key m (kbd "n")     #'next-line)
     (define-key m (kbd "p")     #'previous-line)
     (define-key m (kbd "j")     #'next-line)
