@@ -177,4 +177,4 @@ Explorer, finder, search, and the agent all re-scope to it.
 | Wheel scroll feels off | You're on an old build — update; scrolling is native now. |
 | No git colors in tree | Is the workspace a git repo?  Colors arrive async, give it a beat. |
 | No search | `rg` must be on PATH. |
-| Module missing | `gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so -lutil` |
+| Module missing | `gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so` |
