@@ -1,0 +1,167 @@
+;;; zenith-agent.el --- agentty in a vterm dock, with follow-along  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: Apache-2.0
+
+;;; Commentary:
+;; Runs agentty's real TUI in a vterm buffer docked on the right, scoped to the
+;; active workspace.  Sets AGENTTY_HOST=emacs so agentty emits a private
+;; OSC 5379 whenever a tool touches a file; we intercept it and open that file
+;; natively in the editor area (follow-along), turning the agent from a chat
+;; box into something that drives the editor.
+;;
+;; vterm is the one external dependency -- it is the only Emacs terminal that
+;; renders agentty's animated full-screen TUI faithfully.  Everything else here
+;; is standard Emacs.
+
+;;; Code:
+
+(require 'zenith-workspace)
+(require 'zenith-layout)
+
+(defcustom zenith-agentty-program "agentty"
+  "The agentty executable for the agent dock." :type 'string :group 'zenith)
+(defcustom zenith-agentty-args nil
+  "Extra CLI args passed to agentty (e.g. '(\"-m\" \"...\"))."
+  :type '(repeat string) :group 'zenith)
+(defcustom zenith-follow-along t
+  "When non-nil, open files the agent touches (its OSC 5379 hint)."
+  :type 'boolean :group 'zenith)
+
+(defvar zenith-agent-buffer-name "*zenith-agent*")
+
+(declare-function vterm-mode "ext:vterm")
+(declare-function vterm-send-string "ext:vterm" (string &optional paste))
+(defvar vterm-shell)
+(defvar vterm-environment)
+(defvar vterm--filter-buffer-substring-hook nil)
+
+;;;; OSC 5379 follow-along -----------------------------------------------------
+;;
+;; agentty emits:  ESC ] 5379 ; agentty;{"event":"file","kind":..,"path":..} ST
+;; vterm hands unrecognized OSC strings to `vterm-osc-handlers' (an alist keyed
+;; by the numeric code as a string).  We register 5379.
+
+(defvar zenith-agent--osc-partial ""
+  "Accumulator for an OSC payload split across vterm chunks.")
+
+(defun zenith-agent--handle-follow (payload)
+  "Handle a decoded OSC 5379 PAYLOAD string (\"agentty;{json}\")."
+  (when (and zenith-follow-along
+             (string-prefix-p "agentty;" payload))
+    (let* ((json (substring payload (length "agentty;")))
+           (obj (ignore-errors (json-parse-string json :object-type 'alist))))
+      (when obj
+        (let ((event (alist-get 'event obj))
+              (path  (alist-get 'path obj))
+              (line  (alist-get 'line obj)))
+          (when (and (equal event "file") path (file-exists-p path))
+            (zenith-agent--open-follow path line)))))))
+
+(defun zenith-agent--open-follow (path line)
+  "Open PATH at LINE in the editor area without stealing the agent focus."
+  (let ((win (or (get-window-with-predicate
+                  (lambda (w) (not (window-parameter w 'window-side))))
+                 (selected-window)))
+        (agent-win (selected-window)))
+    (with-selected-window win
+      (find-file path)
+      (when (and line (integerp line))
+        (goto-char (point-min))
+        (forward-line (1- line))))
+    ;; keep the user's focus where it was (usually the agent dock)
+    (when (window-live-p agent-win) (select-window agent-win))))
+
+(defun zenith-agent--register-osc ()
+  "Register the 5379 OSC handler on the local vterm, if supported."
+  (when (boundp 'vterm-osc-handlers)
+    (setq-local vterm-osc-handlers
+                (cons (cons "5379"
+                            (lambda (_command payload)
+                              (zenith-agent--handle-follow payload)))
+                      (default-value 'vterm-osc-handlers)))))
+
+;;;; process -------------------------------------------------------------------
+
+(defun zenith-agent--live-p ()
+  (let ((buf (get-buffer zenith-agent-buffer-name)))
+    (and buf (get-buffer-process buf) t)))
+
+(defun zenith-agent-buffer ()
+  "Return the agent vterm buffer, spawning agentty if needed."
+  (unless (require 'vterm nil t)
+    (user-error "Zenith agent needs the `vterm' package (M-x package-install vterm)"))
+  (let ((buf (get-buffer zenith-agent-buffer-name)))
+    (if (and buf (get-buffer-process buf))
+        buf
+      (let* ((root (zenith-workspace-ensure))
+             (default-directory root)
+             (cmd (string-join
+                   (cons (shell-quote-argument zenith-agentty-program)
+                         (append (list "-w" (shell-quote-argument
+                                             (directory-file-name root)))
+                                 (mapcar #'shell-quote-argument
+                                         zenith-agentty-args)))
+                   " ")))
+        (setq buf (get-buffer-create zenith-agent-buffer-name))
+        (with-current-buffer buf
+          (let ((vterm-shell cmd)
+                (vterm-environment
+                 (append '("AGENTTY_HOST=emacs") vterm-environment)))
+            (vterm-mode))
+          (zenith-agent--register-osc)
+          (setq-local mode-line-format nil))
+        buf))))
+
+(defun zenith-agent-show ()
+  "Show the Agent dock, spawning agentty if needed."
+  (interactive)
+  (zenith-layout-show 'agent (zenith-agent-buffer) t))
+
+(defun zenith-agent-toggle ()
+  "Toggle the Agent dock."
+  (interactive)
+  (zenith-layout-toggle 'agent #'zenith-agent-show))
+
+(defun zenith-agent-restart ()
+  "Kill and respawn agentty (applies changed .agentty config + flags)."
+  (interactive)
+  (when-let ((buf (get-buffer zenith-agent-buffer-name)))
+    (when (get-buffer-process buf)
+      (delete-process (get-buffer-process buf)))
+    (kill-buffer buf))
+  (zenith-agent-show))
+
+;;;; send editor context -------------------------------------------------------
+
+(defun zenith-agent--send (text)
+  "Focus the agent and type TEXT into agentty's composer."
+  (let ((win (zenith-agent-show)))
+    (with-selected-window win
+      (vterm-send-string text))))
+
+(defun zenith-agent-send-region (beg end)
+  "Send the active region to agentty as a fenced code block."
+  (interactive "r")
+  (let* ((file (or (buffer-file-name) (buffer-name)))
+         (code (buffer-substring-no-properties beg end))
+         (lang (if (boundp 'major-mode)
+                   (string-remove-suffix "-mode" (symbol-name major-mode)) "")))
+    (zenith-agent--send
+     (format "From %s:\n```%s\n%s\n```\n" file lang code))))
+
+(defun zenith-agent-send-defun ()
+  "Send the current top-level definition to agentty."
+  (interactive)
+  (save-excursion
+    (mark-defun)
+    (zenith-agent-send-region (region-beginning) (region-end))))
+
+(defun zenith-agent-send-buffer ()
+  "Send a reference to the current file to agentty."
+  (interactive)
+  (when-let ((f (buffer-file-name)))
+    (zenith-agent--send (format "Look at @%s\n"
+                                (file-relative-name
+                                 f (or zenith-workspace-root default-directory))))))
+
+(provide 'zenith-agent)
+;;; zenith-agent.el ends here
