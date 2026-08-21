@@ -449,40 +449,44 @@ folded; folding again would \"shake\")."
                  (agentty-explorer--toggle-dir)))
          (t (agentty-explorer-open)))))))       ; files: open (idempotent)
 
-(defvar agentty-explorer-mode-map
-  (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "RET")   #'agentty-explorer-open)
-    (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
-    ;; CLICKS, the Zed way, robust by construction:
-    ;; • down-mouse-1 → mouse-set-point: selects the dock + places point
-    ;;   ourselves, so mouse-drag-region never owns the gesture in here
-    ;;   (its drag tracking is what made clicks feel dead/erratic);
-    ;; • mouse-1 AND drag-mouse-1 → open: micro-movements during a click
-    ;;   deliver drag-mouse-1 — unbound, that was a silent no-op;
-    ;; • double-mouse-1 → same handler: harmless re-open for files,
-    ;;   inert for dirs (no fold-shake).
-    (define-key m [down-mouse-1]   #'mouse-set-point)
-    (define-key m [mouse-1]        #'agentty-explorer-click)
-    (define-key m [drag-mouse-1]   #'agentty-explorer-click)
-    (define-key m [double-mouse-1] #'agentty-explorer-click)
-    (define-key m [triple-mouse-1] #'ignore)
-    (define-key m [mouse-2]        #'agentty-explorer-click)
-    (define-key m (kbd "n")     #'next-line)
-    (define-key m (kbd "p")     #'previous-line)
-    (define-key m (kbd "j")     #'next-line)
-    (define-key m (kbd "k")     #'previous-line)
-    (define-key m (kbd "u")     #'agentty-explorer-up)
-    (define-key m (kbd "c")     #'agentty-explorer-collapse-all)
-    (define-key m (kbd "g")     #'agentty-explorer-refresh)
-    (define-key m (kbd "a")     #'agentty-explorer-new-file)
-    (define-key m (kbd "A")     #'agentty-explorer-new-dir)
-    (define-key m (kbd "r")     #'agentty-explorer-rename)
-    (define-key m (kbd "d")     #'agentty-explorer-delete)
-    (define-key m (kbd "y")     #'agentty-explorer-copy-path)
-    (define-key m (kbd "q")     (lambda () (interactive)
-                                  (agentty-layout-hide 'explorer)))
-    m)
+(defvar agentty-explorer-mode-map (make-sparse-keymap)
   "Keymap for `agentty-explorer-mode'.")
+
+;; Bindings live OUTSIDE the defvar deliberately: a defvar body never
+;; re-evaluates on reload, so a renamed handler leaves live sessions with
+;; a keymap full of void functions (single click "does nothing" — exactly
+;; what happened).  Mutating the same keymap object updates every existing
+;; buffer instantly on reload.
+(let ((m agentty-explorer-mode-map))
+  (define-key m (kbd "RET")   #'agentty-explorer-open)
+  (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
+  ;; CLICKS, the Zed way, robust by construction:
+  ;; • down-mouse-1 → mouse-set-point: selects the dock + places point
+  ;;   ourselves, so mouse-drag-region never owns the gesture in here;
+  ;; • mouse-1 AND drag-mouse-1 → open: micro-movements during a click
+  ;;   deliver drag-mouse-1 — unbound, that was a silent no-op;
+  ;; • double-mouse-1 → same handler: harmless re-open for files,
+  ;;   inert for dirs (no fold-shake).
+  (define-key m [down-mouse-1]   #'mouse-set-point)
+  (define-key m [mouse-1]        #'agentty-explorer-click)
+  (define-key m [drag-mouse-1]   #'agentty-explorer-click)
+  (define-key m [double-mouse-1] #'agentty-explorer-click)
+  (define-key m [triple-mouse-1] #'ignore)
+  (define-key m [mouse-2]        #'agentty-explorer-click)
+  (define-key m (kbd "n")     #'next-line)
+  (define-key m (kbd "p")     #'previous-line)
+  (define-key m (kbd "j")     #'next-line)
+  (define-key m (kbd "k")     #'previous-line)
+  (define-key m (kbd "u")     #'agentty-explorer-up)
+  (define-key m (kbd "c")     #'agentty-explorer-collapse-all)
+  (define-key m (kbd "g")     #'agentty-explorer-refresh)
+  (define-key m (kbd "a")     #'agentty-explorer-new-file)
+  (define-key m (kbd "A")     #'agentty-explorer-new-dir)
+  (define-key m (kbd "r")     #'agentty-explorer-rename)
+  (define-key m (kbd "d")     #'agentty-explorer-delete)
+  (define-key m (kbd "y")     #'agentty-explorer-copy-path)
+  (define-key m (kbd "q")     (lambda () (interactive)
+                                (agentty-layout-hide 'explorer))))
 
 (define-derived-mode agentty-explorer-mode special-mode "agentty-Explorer"
   "Major mode for the agentty file-tree Explorer."
