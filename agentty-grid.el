@@ -340,37 +340,15 @@ boundary stays anchored to text that will never change again."
   "Replay OPS under inhibit-redisplay, then keep tail-following windows down."
   (agentty-grid--apply-chunks (list ops)))
 
-(defun agentty-grid--apply-chunks (chunks)
-  "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
-No scroll management: the buffer is simply filled and Emacs owns the
-view.  `window-point-insertion-type' t (set in the mode) makes any
-window whose point is at the end follow output natively — the marker
-rides insertions; a window scrolled into history has its point up in
-history and is left completely alone, so gestures are never fought.
-The single fixup below re-engages follow for a window that is LOOKING
-at the end (bottom visible) but whose point stopped shy of point-max
-(wheel scrolls park point on the last visible line, not at the end)."
-  (let* ((inhibit-read-only t)
-         (inhibit-modification-hooks t)
-         ;; GC-quiet batches: a replay allocates strings/faces per run; a GC
-         ;; pause landing mid-batch is a dropped frame.  Raise the threshold
-         ;; for the batch's duration — collections still happen, just
-         ;; between frames instead of inside one.
-         (gc-cons-threshold (* 64 1024 1024))
-         (old-max (point-max))
-         ;; TAIL TEST, two arms:
-         ;;   KEEP-ATTACHED: window-point at/past the old end — robust while
-         ;;   following (residual vscroll can't detach it).
-         ;;   RE-ATTACH: window-start is within ~a screenful of the end —
-         ;;   PURE POSITION MATH, deliberately not pos-visible-in-window-p:
-         ;;   that reads the LAST redisplay's layout, which is stale right
-         ;;   after this batch's edits, and it also fails in the trap state
-         ;;   where the end sits just BELOW the window bottom (clipped
-         ;;   composer) — end not visible → re-attach never fired → the
-         ;;   panel stuck clipped forever.  Distance-from-start math has
-         ;;   neither problem: parked at the bottom OR clipped-by-a-few-rows
-         ;;   both re-attach; a reader a screenful+ up in history stays
-         ;;   detached.  Gated on wheel-quiet so gestures are never grabbed.
+(defun agentty-grid--reconcile-views (&optional old-max)
+  "Re-attach + pin every window that should follow the tail.  IDEMPOTENT.
+Called after each replay batch AND from the heartbeat timer, so no
+wedged view state can persist: a batch that lands mid-gesture defers
+(wheel-quiet gate), and if the stream then goes silent — the deadlock:
+no further batch ever re-ran the fixup — the heartbeat reconciles a
+moment later.  OLD-MAX is the pre-batch end for keep-attached checks;
+from the heartbeat it defaults to the current end."
+  (let* ((old-max (or old-max (point-max)))
          (tails (cl-remove-if-not
                  (lambda (w)
                    (or (>= (window-point w) old-max)
@@ -384,34 +362,10 @@ at the end (bottom visible) but whose point stopped shy of point-max
                             (< (count-lines (window-start w) (point-max))
                                (+ (window-body-height w) 8)))))
                  (get-buffer-window-list (current-buffer) nil t))))
-    (let ((inhibit-redisplay t))
-      ;; save-excursion: patches must never move buffer point — point is
-      ;; the selected window's scroll target.  (Its restore marker does NOT
-      ;; advance past text inserted at the old end — exactly why tail
-      ;; windows, including the selected one, are re-parked below.)
-      (save-excursion
-        (dolist (ops chunks)
-          (agentty-grid--replay ops))
-        ;; TRIM the trailing blank pad.  The live surface is sized to full
-        ;; height, leaving blank rows below the last content (the status
-        ;; bar) — rendered as an ugly dead strip whenever the window shows
-        ;; the buffer end.  Deleting them is safe: --goto-line recreates
-        ;; missing rows on demand when a later frame patches them.
-        (goto-char (point-max))
-        (skip-chars-backward " \t\n")
-        (end-of-line)
-        (when (< (point) (point-max))
-          ;; keep exactly one trailing newline after the last content row
-          (let ((keep (min (point-max) (1+ (point)))))
-            (delete-region keep (point-max))))))
     (dolist (w tails)
       (set-window-point w (point-max))
       ;; HARD PIN (only while the wheel is quiet — never fight a gesture):
       ;; place the last NON-BLANK line exactly at the window's bottom edge.
-      ;; Native follow only scrolls minimally, which can leave the end
-      ;; mid-window; and the live surface is padded with trailing blank
-      ;; rows, so pinning raw point-max shows a blank gap under the status
-      ;; bar.  Anchor on the real content end instead.
       (when (agentty-grid--wheel-quiet-p)
         (let* ((eff-end (save-excursion
                           (goto-char (point-max))
@@ -425,6 +379,36 @@ at the end (bottom visible) but whose point stopped shy of point-max
             (set-window-start w want t))
           (unless (zerop (window-vscroll w))
             (set-window-vscroll w 0)))))))
+
+(defun agentty-grid--apply-chunks (chunks)
+  "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
+No scroll management: the buffer is simply filled and Emacs owns the
+view; `agentty-grid--reconcile-views' (also driven by the heartbeat)
+handles tail follow."
+  (let* ((inhibit-read-only t)
+         (inhibit-modification-hooks t)
+         ;; GC-quiet batches: a replay allocates strings/faces per run; a GC
+         ;; pause landing mid-batch is a dropped frame.  Raise the threshold
+         ;; for the batch's duration — collections still happen, just
+         ;; between frames instead of inside one.
+         (gc-cons-threshold (* 64 1024 1024))
+         (old-max (point-max)))
+    (let ((inhibit-redisplay t))
+      ;; save-excursion: patches must never move buffer point — point is
+      ;; the selected window's scroll target.
+      (save-excursion
+        (dolist (ops chunks)
+          (agentty-grid--replay ops))
+        ;; TRIM the trailing blank pad.  Safe: --goto-line recreates rows
+        ;; on demand when a later frame patches them.
+        (goto-char (point-max))
+        (skip-chars-backward " \t\n")
+        (end-of-line)
+        (when (< (point) (point-max))
+          ;; keep exactly one trailing newline after the last content row
+          (let ((keep (min (point-max) (1+ (point)))))
+            (delete-region keep (point-max))))))
+    (agentty-grid--reconcile-views old-max)))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
@@ -644,7 +628,25 @@ gestures never feel it."
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
 
+(defvar-local agentty-grid--heartbeat nil
+  "Repeating reconcile timer — the deadlock breaker.
+Every half second it re-runs the same idempotent view reconciliation
+the replay path uses.  If a scroll frenzy ends exactly when the stream
+pauses (no further batch to run the fixup), the heartbeat re-attaches
+a moment later — a wedged view state cannot outlive one beat.  Cheap:
+position arithmetic only, no-op when every window is already correct.")
+
+(defun agentty-grid--heartbeat-fn (buf)
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (get-buffer-window buf t)
+        (condition-case nil (agentty-grid--reconcile-views)
+          (error nil))))))
+
 (defun agentty-grid--on-kill ()
+  (when (timerp agentty-grid--heartbeat)
+    (cancel-timer agentty-grid--heartbeat)
+    (setq agentty-grid--heartbeat nil))
   (when (process-live-p agentty-grid--proc)
     (ignore-errors (delete-process agentty-grid--proc)))
   (when agentty-grid--term
@@ -710,6 +712,10 @@ gestures never feel it."
                    :filter #'agentty-grid--filter
                    :sentinel #'agentty-grid--sentinel)))
         (setq agentty-grid--proc proc)
+        (when (timerp agentty-grid--heartbeat)
+          (cancel-timer agentty-grid--heartbeat))
+        (setq agentty-grid--heartbeat
+              (run-with-timer 0.5 0.5 #'agentty-grid--heartbeat-fn buf))
         (set-process-query-on-exit-flag proc nil)
         (set-process-coding-system proc 'binary 'binary)
         (ignore-errors (set-process-window-size proc rows cols)))
