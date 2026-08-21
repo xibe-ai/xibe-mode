@@ -61,6 +61,7 @@ arrive; we coalesce lightly so a flurry of animation frames is one redraw."
 (declare-function agentty-grid--screen-rows "agentty-grid.so")
 (declare-function agentty-grid--evicted "agentty-grid.so")
 (declare-function agentty-grid--render "agentty-grid.so")
+(declare-function agentty-grid--damage "agentty-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
 
@@ -129,10 +130,11 @@ arrive; we coalesce lightly so a flurry of animation frames is one redraw."
 
 ;;;; rendering -----------------------------------------------------------------
 ;;
-;; The buffer mirrors SCROLLBACK (append-only) + SCREEN (rewritten whole).
-;; A marker sits at the boundary.  Each repaint:
-;;   1. appends any scrollback rows that appeared since last time;
-;;   2. deletes the old screen region and inserts a freshly rendered one.
+;; This is ansi-term's model exactly: the buffer holds SCROLLBACK (append-only)
+;; then the SCREEN as `rows' fixed-width lines.  A frame's damage is a handful
+;; of (row, text) overwrites; we go to each damaged line and replace ONLY that
+;; line's characters in place — never the whole screen.  Point stays put, so
+;; Emacs redraws just those lines and there is nothing to flicker.
 
 (defvar-local agentty-grid--sb-drawn 0
   "Scrollback rows already written to the buffer.")
@@ -140,63 +142,94 @@ arrive; we coalesce lightly so a flurry of animation frames is one redraw."
   "Value of the C ring's evicted counter at the last repaint.")
 (defvar-local agentty-grid--screen-beg nil
   "Marker at the first character of the SCREEN region.")
+(defvar-local agentty-grid--painted nil
+  "Non-nil once the screen region has been laid out with `rows' lines.")
 
-(defun agentty-grid--insert-rows (from count)
-  "Insert scrollback rows [FROM, FROM+COUNT) at point with faces."
+(defun agentty-grid--goto-screen-row (y)
+  "Move point to the start of SCREEN row Y (0-based)."
+  (goto-char (marker-position agentty-grid--screen-beg))
+  (forward-line y))
+
+(defun agentty-grid--paint-region (from count at)
+  "Insert rendered rows [FROM, FROM+COUNT) at buffer position AT.
+Returns nothing; leaves point after the inserted text."
   (let ((snap (agentty-grid--render agentty-grid--term from count)))
+    (goto-char at)
     (when snap
       (let ((beg (point)))
-        (insert (aref snap 0) "\n")
+        (insert (aref snap 0))
         (agentty-grid--apply-spans beg (aref snap 1))))))
 
+(defun agentty-grid--full-screen ()
+  "Lay out the SCREEN region as `rows' fixed-width lines from scratch."
+  (let* ((term agentty-grid--term)
+         (sb   (agentty-grid--scroll-len term))
+         (srows (agentty-grid--screen-rows term))
+         (beg  (marker-position agentty-grid--screen-beg)))
+    (delete-region beg (point-max))
+    (agentty-grid--paint-region sb srows beg)
+    (set-marker agentty-grid--screen-beg beg)
+    (setq agentty-grid--painted t)))
+
+(defun agentty-grid--patch-row (y text spans)
+  "Overwrite SCREEN row Y's characters in place with TEXT + face SPANS."
+  (agentty-grid--goto-screen-row y)
+  (let ((beg (point))
+        (end (line-end-position)))
+    ;; Replace only this line's content; keep its trailing newline.
+    (delete-region beg end)
+    (goto-char beg)
+    (insert text)
+    (agentty-grid--apply-spans beg spans)))
+
 (defun agentty-grid--repaint ()
-  "Redraw the buffer from the C terminal like ansi-term: append new
-scrollback, then replace the whole screen region."
+  "Apply the C core's damage to the buffer the way ansi-term does: append
+new scrollback, then patch each damaged screen line in place."
   (when agentty-grid--term
-    (let* ((term  agentty-grid--term)
-           (sb    (agentty-grid--scroll-len term))
-           (srows (agentty-grid--screen-rows term))
+    (let* ((term agentty-grid--term)
+           (sb   (agentty-grid--scroll-len term))
            (evicted (agentty-grid--evicted term))
+           (dmg  (agentty-grid--damage term))
            (inhibit-read-only t)
            (inhibit-modification-hooks t)
            (views (mapcar (lambda (w)
                             (list w (window-start w) (window-point w)
                                   (agentty-grid--at-tail-p w)))
                           (get-buffer-window-list (current-buffer) nil t))))
-      ;; A frame must land in ONE redisplay — mutate under `inhibit-redisplay',
-      ;; exactly as vterm/ansi-term arrange, so nothing is observed half-drawn.
-      (let ((inhibit-redisplay t))
-        ;; The ring dropped rows off the front (past 10000): our prefix no
-        ;; longer corresponds to it, so rebuild from scratch.
-        (when (> evicted agentty-grid--sb-evicted)
-          (setq agentty-grid--sb-evicted evicted
-                agentty-grid--sb-drawn 0
-                agentty-grid--screen-beg nil)
-          (erase-buffer))
-        ;; 1. New scrollback rows: append once, then advance the boundary.
-        (when (> sb agentty-grid--sb-drawn)
-          (goto-char (if agentty-grid--screen-beg
-                         (marker-position agentty-grid--screen-beg)
-                       (point-max)))
-          (agentty-grid--insert-rows agentty-grid--sb-drawn
-                                     (- sb agentty-grid--sb-drawn))
-          (setq agentty-grid--sb-drawn sb)
-          (when agentty-grid--screen-beg
-            (set-marker agentty-grid--screen-beg (point))))
-        ;; 2. Screen: delete the old region and insert a fresh one.
-        (unless agentty-grid--screen-beg
-          (setq agentty-grid--screen-beg (copy-marker (point-max) nil)))
-        (let ((beg (marker-position agentty-grid--screen-beg))
-              (snap (agentty-grid--render term sb srows)))
-          (delete-region beg (point-max))
-          (goto-char beg)
-          (set-marker agentty-grid--screen-beg beg)
-          (when snap
-            (insert (aref snap 0))
-            (agentty-grid--apply-spans beg (aref snap 1)))))
-      ;; Restore views outside `inhibit-redisplay'.  Only move a window that is
-      ;; actually in the wrong place — re-running set-window-start every frame
-      ;; would yank the view back down while the user scrolls.
+      (when dmg
+        ;; One redisplay for the whole batch, like vterm/ansi-term.
+        (let ((inhibit-redisplay t)
+              (full     (aref dmg 0)))
+          ;; Ring overflowed past 10000 rows: our buffer prefix is stale.
+          (when (> evicted agentty-grid--sb-evicted)
+            (setq agentty-grid--sb-evicted evicted
+                  agentty-grid--sb-drawn 0
+                  agentty-grid--screen-beg nil
+                  agentty-grid--painted nil)
+            (erase-buffer))
+          ;; New scrollback: append once above the screen boundary.
+          (when (> sb agentty-grid--sb-drawn)
+            (let ((at (if agentty-grid--screen-beg
+                          (marker-position agentty-grid--screen-beg)
+                        (point-max))))
+              (agentty-grid--paint-region agentty-grid--sb-drawn
+                                          (- sb agentty-grid--sb-drawn) at)
+              (insert "\n")
+              (setq agentty-grid--sb-drawn sb)
+              (when agentty-grid--screen-beg
+                (set-marker agentty-grid--screen-beg (point)))))
+          (unless agentty-grid--screen-beg
+            (setq agentty-grid--screen-beg (copy-marker (point-max) nil)))
+          (if (or full (not agentty-grid--painted))
+              ;; Geometry/clear/scroll: re-render the (small) screen once.
+              (agentty-grid--full-screen)
+            ;; Steady state: patch only the handful of damaged lines.
+            (let ((i 2) (n (length dmg)))
+              (while (< i n)
+                (let ((row (aref dmg i)))
+                  (agentty-grid--patch-row (aref row 0) (aref row 1) (aref row 2)))
+                (setq i (1+ i)))))))
+      ;; Restore/track views outside `inhibit-redisplay'.
       (dolist (v views)
         (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)) (tail (nth 3 v)))
           (when (window-live-p win)
