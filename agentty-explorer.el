@@ -296,7 +296,14 @@
              (when (buffer-live-p buf)
                (with-current-buffer buf
                  (setq agentty-explorer--refresh-timer nil)
-                 (agentty-explorer-refresh))))
+                 ;; NEVER rebuild the tree under an active scroll: refresh
+                 ;; erases + reinserts the whole buffer and restores a
+                 ;; stale window-start — mid-gesture that yanks the view
+                 ;; (the "buggy scroll" while git/agent activity churned
+                 ;; the tree).  Re-check shortly until the wheel is quiet.
+                 (if (agentty-explorer--scroll-quiet-p)
+                     (agentty-explorer-refresh)
+                   (agentty-explorer--schedule-refresh)))))
            (current-buffer)))))
 
 (defun agentty-explorer--sync-watches ()
@@ -466,7 +473,9 @@
   ;; in an unselected dock reads as a phantom selection.
   (setq-local hl-line-sticky-flag nil)
   (hl-line-mode 1)
-  ;; HARD BOTTOM EDGE: clamp before every repaint (see --clamp-scroll).
+  ;; Global scroll stamp (wheel follows the mouse — must be global) +
+  ;; gesture-aware bottom clamp (see --clamp-scroll).
+  (add-hook 'pre-command-hook #'agentty-explorer--note-scroll)
   (add-hook 'pre-redisplay-functions #'agentty-explorer--clamp-scroll nil t)
   (add-hook 'kill-buffer-hook
             (lambda ()
@@ -475,33 +484,57 @@
                 (cancel-timer agentty-explorer--refresh-timer)))
             nil t))
 
+;;;; scroll state --------------------------------------------------------------
+
+(defvar agentty-explorer--last-scroll 0
+  "`float-time' of the last scroll input anywhere (global hook).
+Wheel events follow the MOUSE, so they dispatch with an arbitrary
+buffer selected — the stamp must be global (the same lesson as the
+terminal pane's latch).")
+
+(defun agentty-explorer--note-scroll ()
+  (when (or (and (symbolp this-command) this-command
+                 (string-match-p "scroll" (symbol-name this-command)))
+            (and (consp last-input-event)
+                 (memq (event-basic-type last-input-event)
+                       '(wheel-up wheel-down wheel-left wheel-right
+                         mouse-4 mouse-5))))
+    (setq agentty-explorer--last-scroll (float-time))))
+
+(defun agentty-explorer--scroll-quiet-p ()
+  (> (- (float-time) agentty-explorer--last-scroll) 0.3))
+
 ;;;; overscroll clamp ----------------------------------------------------------
 
 (defun agentty-explorer--clamp-scroll (win)
-  "Clamp WIN so the tree can never scroll past its last row.
-`pre-redisplay-functions' (buffer-local): runs BEFORE the window is
-painted — prevention, not the after-the-fact correction of
-`window-scroll-functions' (which showed a bounce and could be slipped
-by pixel-scroll).  Coding buffers overscroll because Emacs's bottom
-edge has no structural limit (the top is clamped by point-min
-itself); this imposes the missing limit for the tree."
+  "Clamp WIN so the tree can never REST past its last row.
+GESTURE-AWARE: while a wheel gesture is in flight (recent scroll input
+or a live pixel-scroll vscroll) the clamp does NOTHING — correcting
+mid-animation cancels the gesture every frame, which felt like a
+broken wheel (the same bug the terminal pane had).  Overscroll during
+a fling is allowed and settles back within a beat of the gesture
+ending — elastic, like a native tree view."
   (when (and (window-live-p win)
-             (eq (window-buffer win) (current-buffer)))
-    ;; Rows that FULLY fit, in pixels: window-body-height (in lines) is
-    ;; derived from the default char height and OVERSTATES capacity when
-    ;; line-spacing is set (the user's init adds 2px/row) — the clamp then
-    ;; forbade the last notch of scroll and the final row stayed clipped.
-    ;; default-line-height honors line-spacing.
-    (let* ((rows (max 1 (/ (window-body-height win t)
-                           (with-selected-window win (default-line-height)))))
+             (eq (window-buffer win) (current-buffer))
+             (agentty-explorer--scroll-quiet-p)
+             (zerop (window-vscroll win)))
+    (let* ((lh (+ (frame-char-height (window-frame win))
+                  ;; line-spacing adds per-row pixels (buffer-local or
+                  ;; frame default; a float means fraction of char height)
+                  (let ((ls (or line-spacing
+                                (frame-parameter (window-frame win) 'line-spacing)
+                                0)))
+                    (if (floatp ls)
+                        (round (* ls (frame-char-height (window-frame win))))
+                      ls))))
+           (rows (max 1 (/ (window-body-height win t) lh)))
            (max-start
             (save-excursion
               (goto-char (point-max))
               (forward-line (- (1- rows)))
               (line-beginning-position))))
       (when (> (window-start win) max-start)
-        (set-window-start win max-start t)
-        (set-window-vscroll win 0)))))
+        (set-window-start win max-start t)))))
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
 
