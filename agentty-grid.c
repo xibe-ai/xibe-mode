@@ -316,6 +316,25 @@ static int pty_read(Session *s) {
         pid_t r = waitpid(s->pid, &status, WNOHANG);
         if (r == s->pid) s->alive = 0;
     }
+    /* Answer any DSR cursor-position query (ESC [ 6 n): agentty sends this at
+     * startup (inline mouse anchor) and waits ~150ms for a reply.  A real
+     * terminal answers ESC [ row ; col R; our dumb pty must too, else agentty
+     * stalls that window every startup.  Report row 1, col 1 (the grid host
+     * paints from the top). */
+    if (s->alive && s->inlen >= 4) {
+        for (size_t i = 0; i + 3 < s->inlen; ++i) {
+            if (s->inbuf[i] == 0x1b && s->inbuf[i+1] == '[' &&
+                s->inbuf[i+2] == '6' && s->inbuf[i+3] == 'n') {
+                const char *cpr = "\x1b[1;1R";
+                ssize_t w = write(s->fd, cpr, 6);
+                (void)w;
+                /* splice the query out so we don't answer it twice */
+                memmove(s->inbuf + i, s->inbuf + i + 4, s->inlen - (i + 4));
+                s->inlen -= 4;
+                --i;
+            }
+        }
+    }
     return any;
 }
 
