@@ -149,15 +149,18 @@ rewritten in place from here down.")
           face))))
 
 (defun agentty-grid--apply-runs (bol line-end runs)
-  "Apply RUNS (row-local BEG END FG BG ATTRS) to the line at [BOL LINE-END)."
-  (add-face-text-property bol line-end 'default t)
+  "Apply RUNS (row-local BEG END FG BG ATTRS) to the line at [BOL LINE-END).
+Only explicit run colours are applied — unstyled cells keep the buffer's own
+`default' face.  Colours are PREPENDED (append=nil) so they take priority over
+any inherited face (a theme's `default' foreground must not override them,
+which is exactly what made grid text render invisible under a custom theme)."
   (cl-loop for run across runs do
            (let ((beg (nth 0 run)) (end (nth 1 run))
                  (fg (nth 2 run)) (bg (nth 3 run)) (attrs (nth 4 run)))
              (add-face-text-property
               (min line-end (+ bol beg))
               (min line-end (+ bol end))
-              (agentty-grid--face fg bg attrs) t))))
+              (agentty-grid--face fg bg attrs) nil))))
 
 ;;;; painting ------------------------------------------------------------------
 
