@@ -68,6 +68,22 @@ work for no visible benefit."
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
 (defvar-local agentty-grid--scroll-latch 0
   "`float-time' of the most recent user scroll command in this buffer.")
+(defvar-local agentty-grid--stat-chunks 0 "PTY chunks received.")
+(defvar-local agentty-grid--stat-ops 0 "Ops decoded.")
+(defvar-local agentty-grid--stat-last 0 "float-time of last PTY chunk.")
+
+(defun agentty-grid-stats ()
+  "Report grid stream liveness for the current buffer.
+Say when the last PTY chunk arrived — the discriminator for \"who stalled\":
+if chunks keep arriving while the UI is frozen, the stall is host-side; if
+they stopped, the app's render loop went quiet."
+  (interactive)
+  (message "agentty-grid: %d chunks, %d ops, last chunk %.2fs ago, queued %d, timer %s"
+           agentty-grid--stat-chunks agentty-grid--stat-ops
+           (if (zerop agentty-grid--stat-last) -1.0
+             (- (float-time) agentty-grid--stat-last))
+           (length agentty-grid--queued)
+           (if agentty-grid--pending "armed" "idle")))
 
 (defconst agentty-grid--scroll-grace 0.8
   "Seconds after a user scroll during which replay must not move the view.
@@ -275,10 +291,13 @@ boundary stays anchored to text that will never change again."
   (let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
+        (setq agentty-grid--stat-chunks (1+ agentty-grid--stat-chunks)
+              agentty-grid--stat-last (float-time))
         (condition-case err
             (when agentty-grid--term
               (agentty-grid--maybe-follow bytes)
               (let ((ops (agentty-grid--feed agentty-grid--term bytes)))
+                (setq agentty-grid--stat-ops (+ agentty-grid--stat-ops (length ops)))
                 (when (> (length ops) 0)
                   (if (> agentty-grid-timer-delay 0)
                       (progn
@@ -538,7 +557,15 @@ yanks a scrolled-up user back to the bottom."
                                   default-directory))
            (process-environment
             ;; BINARY GRID path: structured cell diffs, not ANSI.
-            (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color")
+            ;; MAYA_FORCE_SYNC: maya's terminal detection gates animation
+            ;; quality (33ms vs 100ms streaming tick, reveal-glide) on
+            ;; recognising a modern terminal via env markers — which this
+            ;; host doesn't set, so agentty degraded to the Apple-Terminal
+            ;; path (the "animation stalls until a keypress" texture).
+            ;; Grid frames are applied atomically under inhibit-redisplay,
+            ;; strictly better than DEC-2026 sync — declare it.
+            (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color"
+                          "MAYA_FORCE_SYNC=1")
                     process-environment)))
       (let ((inhibit-read-only t)) (erase-buffer))
       (when agentty-grid--home (set-marker agentty-grid--home nil))
