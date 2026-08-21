@@ -169,7 +169,13 @@ starved the event loop so scrolling could not move."
            (views (mapcar (lambda (w) (list w (window-start w) (window-point w)
                                             (agentty-grid--at-tail-p w)))
                           (get-buffer-window-list (current-buffer) nil t))))
-      (let ((inhibit-redisplay t))
+      ;; NOTE: deliberately NOT binding `inhibit-redisplay' here.  It only
+      ;; DEFERS redisplay; when the binding is released Emacs does a catch-up
+      ;; pass, and having been blind during the edits it repaints broadly
+      ;; instead of incrementally -- which is itself a blink.  The edits below
+      ;; are surgical (a few chars per row, faces only where they differ), so
+      ;; letting redisplay see them as they happen is both correct and cheaper.
+      (progn
         ;; The ring dropped rows off the front: our buffer prefix no longer
         ;; corresponds to it, so start over.  Only happens past 10000 rows.
         (when (> evicted agentty-grid--sb-evicted)
