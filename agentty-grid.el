@@ -221,11 +221,8 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
          (scroll (aref snap 7))
          (inhibit-read-only t)
          (inhibit-modification-hooks t)
-         ;; Which windows were following the tail BEFORE we mutate the buffer?
-         ;; (Must be sampled first: painting moves point-max.)
-         (following (cl-remove-if-not
-                     #'agentty-grid--window-at-tail-p
-                     (get-buffer-window-list (current-buffer) nil t))))
+         ;; Windows showing this buffer (we pin them to the screen top below).
+         (following (get-buffer-window-list (current-buffer) nil t)))
     (setq agentty-grid--cols cols agentty-grid--rows rows)
     ;; 1. Committed rows join the frozen prefix (above the marker).
     (agentty-grid--append-scrollback scroll)
@@ -260,16 +257,13 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       ;;    Emacs cursor on an empty line and made its last row appear to erase.
       (setq cursor-type nil)
       (ignore crow ccol cvis))
-    ;; ── SCROLLBACK / SCROLL-FOLLOW ──
-    ;; The buffer holds the WHOLE transcript, so Emacs gives native scrollback
-    ;; (C-v/M-v, isearch, yank) and a native scrollbar for free.  Behave like a
-    ;; terminal: follow the tail only for windows that were ALREADY at the
-    ;; bottom; if the user scrolled up to read history, leave their view alone.
+    ;; The live region is exactly ONE SCREEN (a fixed term_h viewport that
+    ;; agentty redraws in place), so pin every window to its top.  Scrolling
+    ;; back through older turns is agentty's own job — it re-renders the
+    ;; viewport as you scroll inside it, like any full-screen TUI.
     (dolist (win following)
       (when (window-live-p win)
-        (with-selected-window win
-          (goto-char (point-max))
-          (recenter -1))))))
+        (set-window-start win (point-min) t)))))
 
 (defvar agentty-grid--trace nil
   "When non-nil, append a diagnostic line per paint to this file path.")
