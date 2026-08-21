@@ -361,17 +361,27 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       (agentty-grid--sync-size win))))
 
 (defun agentty-grid--sync-size (win)
-  "Push WIN's body dimensions to the pty (SIGWINCH) and the decoder."
+  "Push WIN's body dimensions to the pty (SIGWINCH) and the decoder.
+On a WIDTH change the existing buffer content (scrollback + live rows) was laid
+out at the old width and must be discarded so the new full frame re-renders
+cleanly — exactly what a terminal does on reflow."
   (when (window-live-p win)
     (let ((cols (window-body-width win))
           (rows (window-body-height win)))
       (when (and (> cols 0) (> rows 0)
                  (or (/= cols agentty-grid--cols) (/= rows agentty-grid--rows)))
-        (setq agentty-grid--cols cols agentty-grid--rows rows)
-        (when (process-live-p agentty-grid--proc)
-          (ignore-errors (set-process-window-size agentty-grid--proc rows cols)))
-        (when agentty-grid--handle
-          (ignore-errors (agentty-grid--resize agentty-grid--handle cols rows)))))))
+        (let ((width-changed (/= cols agentty-grid--cols)))
+          (setq agentty-grid--cols cols agentty-grid--rows rows)
+          (when agentty-grid--handle
+            (ignore-errors (agentty-grid--resize agentty-grid--handle cols rows)))
+          (when (process-live-p agentty-grid--proc)
+            ;; SIGWINCH -> agentty re-renders a full frame at the new size.
+            (ignore-errors (set-process-window-size agentty-grid--proc rows cols)))
+          (when width-changed
+            ;; discard the stale-width buffer; the incoming full frame rebuilds it
+            (let ((inhibit-read-only t) (inhibit-modification-hooks t))
+              (erase-buffer)
+              (setq agentty-grid--live-start nil))))))))
 
 ;;;; entry point ---------------------------------------------------------------
 
