@@ -416,6 +416,15 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
 
 ;;;; mode ----------------------------------------------------------------------
 
+(defun agentty-grid--apply-scroll-bars ()
+  "Force a right-hand vertical scroll bar on every window showing this buffer.
+A side window (the dock) does not inherit the buffer's `vertical-scroll-bar',
+so set it explicitly per window."
+  (dolist (win (get-buffer-window-list (current-buffer) nil t))
+    (when (window-live-p win)
+      (ignore-errors
+        (set-window-scroll-bars win nil 'right nil nil t)))))
+
 (define-derived-mode agentty-grid-mode special-mode "agentty:grid"
   "Major mode for an agentty session rendered from binary grid frames."
   (setq-local truncate-lines t
@@ -428,6 +437,14 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
   ;; Stable dark canvas regardless of the user's theme.
   (face-remap-add-relative 'default :background "#0a0a0f" :foreground "#d8d8d8")
   (buffer-disable-undo)
+  ;; Scrollbar: the buffer is the full screen while the dock window is often
+  ;; shorter, so there IS something to scroll.  Ask for a right-hand bar both
+  ;; buffer-locally and on the window (a side window won't pick up the buffer
+  ;; default on its own), and enable wheel scrolling.
+  (setq-local vertical-scroll-bar 'right)
+  (add-hook 'window-configuration-change-hook
+            #'agentty-grid--apply-scroll-bars nil t)
+  (agentty-grid--apply-scroll-bars)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
 
