@@ -227,25 +227,23 @@ and cleared by the renderer.")
                                                  (ash (logand (aref s (+ q 2)) #x3F) 6)
                                                  (logand (aref s (+ q 3)) #x3F))
                                       q (+ q 4))))
+                              ;; COLUMN MODEL (see maya build_row_runs):
+                              ;;   run.col   = COLUMN of the first cell
+                              ;;   run.len   = number of CODEPOINTS
+                              ;;   a wide glyph occupies 2 columns but is 1
+                              ;;   codepoint; maya folds the trailing half out.
+                              ;; Our grid is indexed by COLUMN and the buffer
+                              ;; line by CHARACTER, so the two agree exactly as
+                              ;; long as every glyph is 1 column wide — which is
+                              ;; the case for agentty's UI (verified: every
+                              ;; row's string-width == cols).  We therefore
+                              ;; advance one cell per codepoint and do NOT
+                              ;; insert filler cells: a filler would add a
+                              ;; column the buffer doesn't have and shift every
+                              ;; later cell's face.
                               (when (< x limit)
                                 (aset row-text x cp)
-                                (aset row-sty  x sty)
-                                ;; agentty's `col' counts COLUMNS but `len'
-                                ;; counts CODEPOINTS: a wide glyph is one
-                                ;; codepoint occupying two columns.  Reserve the
-                                ;; trailing column (blank, same style) so the
-                                ;; next run lands on the column agentty meant --
-                                ;; otherwise every cell after a wide glyph is
-                                ;; shifted and its colour bleeds one cell left.
-                                (when (and (= (char-width cp) 2) (< (1+ x) limit))
-                                  ;; Trailing half of a wide glyph.  It is
-                                  ;; covered on screen by the glyph itself, so
-                                  ;; it carries NO style — giving it the glyph's
-                                  ;; style would claim a face for a cell that
-                                  ;; never renders one.
-                                  (aset row-text (1+ x) ?\s)
-                                  (aset row-sty  (1+ x) 0)
-                                  (setq x (1+ x))))
+                                (aset row-sty  x sty))
                               (setq x (1+ x) i (1+ i))))
                           (setq agentty-grid--changed t)
                           (aset agentty-grid--dirty y t)
