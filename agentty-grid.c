@@ -72,6 +72,12 @@ typedef struct {
 
     Style styles[MAX_STYLES];
 
+    /* Per-screen-row damage.  The host rewrites only the rows that actually
+     * changed: replacing the whole screen region every frame made redisplay
+     * repaint all of it, which reads as a blink. */
+    unsigned char *dirty_rows;   /* rows bytes */
+    int   all_dirty;             /* force a full screen rewrite */
+
     unsigned char *acc;        /* undecoded byte accumulator */
     size_t acc_len, acc_cap;
 
@@ -104,6 +110,11 @@ static void ring_push(Term *t, const Cell *row) {
     memcpy(t->ring + (size_t)slot * t->cols, row, (size_t)t->cols * sizeof(Cell));
 }
 
+static void mark_row(Term *t, int y) {
+    if (t->dirty_rows && y >= 0 && y < t->rows) t->dirty_rows[y] = 1;
+    t->dirty = 1;
+}
+
 static void screen_alloc(Term *t, int cols, int rows) {
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
@@ -115,9 +126,12 @@ static void screen_alloc(Term *t, int cols, int rows) {
     free(t->screen);
     t->screen = calloc((size_t)cols * rows, sizeof(Cell));
     for (int i = 0; i < cols * rows; ++i) t->screen[i].ch = ' ';
+    free(t->dirty_rows);
+    t->dirty_rows = calloc((size_t)rows, 1);
     t->cols = cols;
     t->rows = rows;
     t->dirty = 1;
+    t->all_dirty = 1;
 }
 
 /* --------------------------------------------------------- frame decoding -- */
@@ -148,6 +162,7 @@ static void scroll_up(Term *t, int n) {
         t->screen[i].ch = ' '; t->screen[i].style = 0;
     }
     t->dirty = 1;
+    t->all_dirty = 1;      /* every screen row shifted */
 }
 
 static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
@@ -174,6 +189,7 @@ static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
             t->screen[i].ch = ' '; t->screen[i].style = 0;
         }
         t->dirty = 1;
+        t->all_dirty = 1;
         return;
     }
 
@@ -213,12 +229,14 @@ static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
                    for (int b = 1; b < nb; ++b) cp = (cp << 6) | (rd8(&r) & 0x3F); }
             if (y >= 0 && y < t->rows && x >= 0 && x < t->cols) {
                 Cell *c = &t->screen[(size_t)y * t->cols + x];
-                c->ch = cp ? cp : ' ';
-                c->style = sty;
+                if (c->ch != (cp ? cp : ' ') || c->style != sty) {
+                    c->ch = cp ? cp : ' ';
+                    c->style = sty;
+                    mark_row(t, y);     /* only rows that really changed */
+                }
             }
             ++x;
         }
-        t->dirty = 1;
     }
 }
 
@@ -271,7 +289,7 @@ static emacs_value F_free(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     int h = (int)as_int(e, a[0]);
     if (h < 0 || h >= MAX_TERMS || !g_terms[h]) return Qnil;
     Term *t = g_terms[h];
-    free(t->screen); free(t->ring); free(t->acc); free(t);
+    free(t->screen); free(t->ring); free(t->acc); free(t->dirty_rows); free(t);
     g_terms[h] = NULL;
     return Qt;
 }
@@ -353,6 +371,27 @@ static emacs_value color_lisp(emacs_env *e, GColor c) {
                   return e->make_string(e, hex, (ptrdiff_t)strlen(hex)); }
         default: return Qnil;
     }
+}
+
+/* (agentty-grid--dirty-rows H) -> vector of screen row indices to redraw,
+ * or t meaning "all of them".  Consumes the damage set. */
+static emacs_value F_dirty_rows(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
+    (void)n; (void)d;
+    Term *t = term_of(e, a[0]);
+    if (!t) return Qnil;
+    if (t->all_dirty) {
+        t->all_dirty = 0;
+        if (t->dirty_rows) memset(t->dirty_rows, 0, (size_t)t->rows);
+        return Qt;
+    }
+    emacs_value *ys = malloc(sizeof(emacs_value) * (size_t)t->rows);
+    int k = 0;
+    for (int y = 0; y < t->rows; ++y)
+        if (t->dirty_rows && t->dirty_rows[y]) ys[k++] = e->make_integer(e, y);
+    if (t->dirty_rows) memset(t->dirty_rows, 0, (size_t)t->rows);
+    emacs_value v = e->funcall(e, e->intern(e, "vector"), k, ys);
+    free(ys);
+    return v;
 }
 
 /* (agentty-grid--render H TOP HEIGHT) -> [TEXT SPANS]
@@ -446,6 +485,7 @@ int emacs_module_init(struct emacs_runtime *rt) {
     bind(e, "agentty-grid--scroll-len",  1, 1, F_scroll_len,  "Rows in the scrollback ring.");
     bind(e, "agentty-grid--screen-rows", 1, 1, F_screen_rows, "Screen height in rows.");
     bind(e, "agentty-grid--evicted",     1, 1, F_evicted,     "Rows dropped off the ring front.");
+    bind(e, "agentty-grid--dirty-rows",  1, 1, F_dirty_rows,  "Damaged screen rows (vector), or t for all.");
     bind(e, "agentty-grid--render",     3, 3, F_render,     "Render [TOP,TOP+HEIGHT) -> [TEXT SPANS].");
 
     emacs_value feat = e->intern(e, "agentty-grid-module");

@@ -60,6 +60,7 @@
 (declare-function agentty-grid--scroll-len "agentty-grid.so")
 (declare-function agentty-grid--screen-rows "agentty-grid.so")
 (declare-function agentty-grid--evicted "agentty-grid.so")
+(declare-function agentty-grid--dirty-rows "agentty-grid.so")
 (declare-function agentty-grid--render "agentty-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
@@ -177,17 +178,35 @@ starved the event loop so scrolling could not move."
                 (insert (aref snap 0) "\n")
                 (agentty-grid--apply-spans beg (aref snap 1)))))
           (setq agentty-grid--sb-drawn sb))
-        ;; 2. Rewrite the screen region (always dirty, always small).
-        (let ((snap (agentty-grid--render term sb srows)))
-          (when snap
-            (unless agentty-grid--screen-beg
-              (setq agentty-grid--screen-beg (copy-marker (point-max) nil)))
-            (let ((beg (marker-position agentty-grid--screen-beg)))
-              (delete-region beg (point-max))
-              (goto-char beg)
-              (set-marker agentty-grid--screen-beg beg)
-              (insert (aref snap 0))
-              (agentty-grid--apply-spans beg (aref snap 1))))))
+        ;; 2. Screen: rewrite ONLY the rows C says changed.  Replacing the
+        ;;    whole screen region every frame made Emacs redisplay repaint all
+        ;;    of it -- that is the blink.  `dirty' is t on a structural change
+        ;;    (resize/clear/scroll), else a vector of row indices.
+        (let ((dirty (agentty-grid--dirty-rows term)))
+          (unless agentty-grid--screen-beg
+            (setq agentty-grid--screen-beg (copy-marker (point-max) nil))
+            (setq dirty t))
+          ;; ensure the screen region exists and is srows lines
+          (let ((beg (marker-position agentty-grid--screen-beg)))
+            (when (eq dirty t)
+              (let ((snap (agentty-grid--render term sb srows)))
+                (when snap
+                  (delete-region beg (point-max))
+                  (goto-char beg)
+                  (set-marker agentty-grid--screen-beg beg)
+                  (insert (aref snap 0))
+                  (agentty-grid--apply-spans beg (aref snap 1)))))
+            (when (and (vectorp dirty) (> (length dirty) 0))
+              (cl-loop for y across dirty do
+                       (let ((snap (agentty-grid--render term (+ sb y) 1)))
+                         (when snap
+                           (goto-char beg)
+                           (when (zerop (forward-line y))
+                             (let ((bol (point)))
+                               (delete-region bol (line-end-position))
+                               (goto-char bol)
+                               (insert (aref snap 0))
+                               (agentty-grid--apply-spans bol (aref snap 1)))))))))))
       ;; Restore views outside inhibit-redisplay (window positioning needs it).
       (dolist (v views)
         (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)) (tail (nth 3 v)))
