@@ -4,6 +4,19 @@ A clean, **Zed-like IDE for Emacs**, built around
 [agentty](https://github.com/1ay1/agentty) as the agent.
 
 <p align="center">
+  <a href="https://www.gnu.org/software/emacs/"><img alt="Emacs 29.1+" src="https://img.shields.io/badge/Emacs-29.1%2B-7F5AB6?logo=gnuemacs&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg"></a>
+  <img alt="Pure Elisp" src="https://img.shields.io/badge/deps-zero%20packages-brightgreen">
+  <img alt="Themes" src="https://img.shields.io/badge/themes-31-ff69b4">
+  <a href="https://github.com/1ay1/agentty-mode/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/1ay1/agentty-mode?style=social"></a>
+</p>
+
+> **Your editor, your agent, one frame.** A three-dock IDE — file tree ·
+> your buffers · a live [agentty](https://github.com/1ay1/agentty) coding
+> agent — where the agent's edits *open in your editor as it works*.  Built on
+> stock Emacs with **no external package dependencies**.
+
+<p align="center">
   <img src="docs/demo.gif" alt="agentty-mode demo" width="100%">
 </p>
 
@@ -126,6 +139,27 @@ Or open a specific project:
 In the Explorer: `RET`/click open/toggle, `TAB` fold, `a`/`A` new file/dir,
 `r` rename, `d` delete, `y` copy path, `u` parent, `c` collapse all, `g`
 refresh, `q` hide.  Full tables in the [GUIDE](GUIDE.md).
+
+## Themes
+
+**31 built-in color themes** paint the *whole* UI — editor, gutter, modeline,
+tabs, Explorer, and syntax — from one cohesive palette each.  Switch live:
+
+| Key | Action |
+|-----|--------|
+| `C-c a T` | Pick a theme (completing-read) |
+| `C-c a ]` / `C-c a [` | Next / previous |
+| `C-c a R` | Random |
+
+Tokyo Night · Catppuccin (Mocha/Macchiato/Latte) · Gruvbox · Nord · Dracula ·
+Kanagawa · Rosé Pine (+ Dawn) · Everforest · One Dark · Nightfox · Material
+Ocean · Palenight · Solarized · Monokai Pro · Ayu · Oxocarbon · Zenburn ·
+GitHub (Dark/Light) · Carbonfox · **Matrix** · **Synthwave '84** · **Cyberpunk**
+· Deep Space · Coffee — and more.
+
+```elisp
+(setq agentty-color-theme 'tokyo-night)  ; nil = inherit your own colors
+```
 
 ## How the agent integration works
 
