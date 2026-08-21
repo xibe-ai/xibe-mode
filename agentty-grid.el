@@ -168,11 +168,17 @@ deleting trailing lines — never a wholesale erase (which flickers)."
       (goto-char (point-max))
       (dotimes (_ (- rows have))
         (insert "\n" blank)))
-     ((> have rows)                      ; shrink: drop trailing lines
+     ((> have rows)                      ; shrink: drop the last (have-rows) lines
+      ;; Move to the START of the first line to drop = line index `rows`
+      ;; (0-based) within the live region, then delete its preceding newline
+      ;; through end-of-buffer.  This removes exactly the trailing lines
+      ;; WITHOUT merging row `rows-1` into anything.
       (goto-char base)
-      (forward-line rows)
-      (when (> (point) base)
-        (delete-region (max base (1- (point))) (point-max)))))))
+      (if (zerop (forward-line rows))
+          ;; landed at BOL of line `rows`: delete from the newline before it
+          (delete-region (max base (1- (point))) (point-max))
+        ;; fewer lines than expected already — nothing to shrink
+        nil)))))
 
 (defun agentty-grid--append-scrollback (scroll)
   "Append committed SCROLL rows ([TEXT RUNS] pairs) before the live marker."
@@ -208,16 +214,21 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
     ;;    unchanged row is never touched (no flicker, cheap).
     (let ((base (marker-position agentty-grid--live-start)))
       (cl-loop for entry across live do
-               (let ((rownum (aref entry 0))
-                     (text   (aref entry 1))
-                     (runs   (aref entry 2)))
+               (let* ((rownum (aref entry 0))
+                      (raw    (aref entry 1))
+                      (runs   (aref entry 2))
+                      ;; Pad/truncate to EXACTLY cols so every line is the same
+                      ;; width — the buffer stays a perfect cols×rows grid and
+                      ;; row/line addressing can never drift (that drift was the
+                      ;; last-row corruption during streaming).
+                      (text   (let ((n (length raw)))
+                                (cond ((= n cols) raw)
+                                      ((< n cols) (concat raw (make-string (- cols n) ?\s)))
+                                      (t (substring raw 0 cols))))))
                  (goto-char base)
                  (when (zerop (forward-line rownum))
                    (let* ((bol (point)) (eol (line-end-position))
                           (old (buffer-substring-no-properties bol eol)))
-                     ;; Only touch the row when its TEXT changed.  If it's
-                     ;; identical, its faces are already correct from the last
-                     ;; paint, so skip the (expensive) face reapply entirely.
                      (unless (string= old text)
                        (delete-region bol eol)
                        (goto-char bol)
