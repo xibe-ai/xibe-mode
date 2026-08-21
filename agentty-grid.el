@@ -23,10 +23,12 @@
   "Terminal renderer for the agentty dock."
   :group 'agentty)
 
-(defcustom agentty-grid-timer-delay 0.0
+(defcustom agentty-grid-timer-delay 0.016
   "Seconds to coalesce output before replaying.
-0 means replay each process chunk as it arrives (what ansi-term does); a small
-positive value batches bursts into one redisplay."
+Updates within this window batch into ONE buffer replay + redisplay
+(0.016 ≈ 60fps).  A long streamed turn delivers PTY chunks far faster than
+the eye can see; replaying each one individually (0) triples the buffer
+work for no visible benefit."
   :type 'number :group 'agentty-grid)
 
 ;;;; module --------------------------------------------------------------------
@@ -62,7 +64,8 @@ positive value batches bursts into one redisplay."
 (defvar-local agentty-grid--follow nil
   "Optional function called with an OSC 5379 payload string.")
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
-(defvar-local agentty-grid--queued [] "Ops awaiting a coalesced replay.")
+(defvar-local agentty-grid--queued nil
+  "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
 
 ;;;; faces ---------------------------------------------------------------------
 
@@ -160,10 +163,18 @@ positive value batches bursts into one redisplay."
       (when (< have n) (insert (make-string (- n have) ?\n))))))
 
 (defun agentty-grid--goto-line (row)
-  "Move point to the start of live-region line ROW (0-based), creating it."
-  (agentty-grid--ensure-lines (1+ row))
+  "Move point to the start of live-region line ROW (0-based), creating it.
+O(row walk), no line counting: `forward-line' reports the shortfall and we
+pad exactly that many newlines.  (The old version ran `count-lines' over the
+whole live region for EVERY op — quadratic over a long streamed turn.)"
   (goto-char (agentty-grid--home-pos))
-  (forward-line row))
+  (let ((short (forward-line row)))
+    (when (> short 0)
+      (goto-char (point-max))
+      (unless (bolp) (insert "\n") (setq short (1- short)))
+      (insert (make-string short ?\n))
+      (forward-line (- short)))
+    (beginning-of-line)))
 
 (defun agentty-grid--patch (row col text face)
   "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE."
@@ -252,8 +263,10 @@ boundary stays anchored to text that will never change again."
                 (when (> (length ops) 0)
                   (if (> agentty-grid-timer-delay 0)
                       (progn
-                        (setq agentty-grid--queued
-                              (vconcat agentty-grid--queued ops))
+                        ;; Push the chunk; --flush replays in arrival order.
+                        ;; (vconcat-ing onto one vector re-copied the whole
+                        ;; queue per chunk — quadratic over a long turn.)
+                        (push ops agentty-grid--queued)
                         (unless agentty-grid--pending
                           (setq agentty-grid--pending
                                 (run-with-timer agentty-grid-timer-delay nil
@@ -263,13 +276,20 @@ boundary stays anchored to text that will never change again."
 
 (defun agentty-grid--apply (ops)
   "Replay OPS under inhibit-redisplay, then keep tail-following windows down."
+  (agentty-grid--apply-chunks (list ops)))
+
+(defun agentty-grid--apply-chunks (chunks)
+  "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
+All queued chunks replay under a single inhibit-redisplay window and a
+single tail-follow pass — one redisplay for the whole coalesced batch."
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
         (views (mapcar (lambda (w)
                          (cons w (agentty-grid--at-tail-p w)))
                        (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
-      (agentty-grid--replay ops))
+      (dolist (ops chunks)
+        (agentty-grid--replay ops)))
     (dolist (v views)
       (let ((win (car v)) (tail (cdr v)))
         (when (and (window-live-p win) tail)
@@ -282,9 +302,10 @@ boundary stays anchored to text that will never change again."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (setq agentty-grid--pending nil)
-      (let ((ops agentty-grid--queued))
-        (setq agentty-grid--queued [])
-        (condition-case err (agentty-grid--apply ops)
+      (let ((chunks (nreverse agentty-grid--queued)))
+        (setq agentty-grid--queued nil)
+        (condition-case err
+            (agentty-grid--apply-chunks chunks)
           (error (message "agentty-grid replay: %S" err)))))))
 
 (defun agentty-grid--tail-start (win)
@@ -406,6 +427,10 @@ boundary stays anchored to text that will never change again."
               show-trailing-whitespace nil
               cursor-type nil            ; agentty draws its own caret cell
               global-hl-line-mode nil)
+  ;; A terminal surface has no line numbers (they also add per-line redisplay
+  ;; cost on a buffer that is patched thousands of times per turn).
+  (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
+  (setq-local display-line-numbers nil)
   ;; Scroll like a terminal.
   (setq-local scroll-conservatively 101
               scroll-margin 0
@@ -466,7 +491,7 @@ boundary stays anchored to text that will never change again."
       (setq agentty-grid--term (agentty-grid--new)
             agentty-grid--cols cols
             agentty-grid--rows rows
-            agentty-grid--queued []
+            agentty-grid--queued nil
             agentty-grid--home nil
             agentty-grid--surface 0)
       (let ((proc (make-process
