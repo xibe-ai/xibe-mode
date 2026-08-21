@@ -208,24 +208,39 @@ starved the event loop so scrolling could not move."
                                (insert (aref snap 0))
                                (agentty-grid--apply-spans bol (aref snap 1)))))))))))
       ;; Restore views outside inhibit-redisplay (window positioning needs it).
+      ;; Crucially, only MOVE a window that is actually in the wrong place.
+      ;; Re-running set-window-start/point every frame re-scrolls the window
+      ;; underneath the user: after scrolling up a little the tail is still on
+      ;; screen, so the tail branch fired on every frame and yanked the view
+      ;; back down -- that is the blink-while-scrolled.
       (dolist (v views)
         (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)) (tail (nth 3 v)))
           (when (window-live-p win)
             (if tail
-                (let ((h (window-body-height win)))
-                  (set-window-point win (point-max))
-                  (save-excursion
-                    (goto-char (point-max))
-                    (forward-line (- (1- h)))
-                    (set-window-start win (point) t)))
+                (let* ((h (window-body-height win))
+                       (want (save-excursion
+                               (goto-char (point-max))
+                               (forward-line (- (1- h)))
+                               (point))))
+                  (unless (eq (window-start win) want)
+                    (set-window-start win want t))
+                  (unless (eq (window-point win) (point-max))
+                    (set-window-point win (point-max))))
               (unless (eq (window-start win) start)
                 (set-window-start win (min start (point-max)) t)
                 (set-window-point win (min pt (point-max)))))))))))
 
 (defun agentty-grid--at-tail-p (win)
-  "Non-nil if WIN is showing the bottom of the buffer."
-  (>= (+ (line-number-at-pos (window-start win)) (window-body-height win) -1)
-      (line-number-at-pos (point-max))))
+  "Non-nil if WIN is parked exactly at the bottom of the buffer.
+Strict on purpose: if the user scrolled up even a little we must NOT treat
+them as following, or every frame would snap the view back to the bottom.
+We compare against the window-start a tail-following window would have."
+  (let* ((h (window-body-height win))
+         (want (save-excursion
+                 (goto-char (point-max))
+                 (forward-line (- (1- h)))
+                 (point))))
+    (>= (window-start win) want)))
 
 ;;;; process -------------------------------------------------------------------
 
