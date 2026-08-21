@@ -133,8 +133,25 @@ they stopped, the app's render loop went quiet."
 
 (defun agentty-grid--face (fg bg attrs)
   "Build (and cache) a face plist from a [fg bg attrs] triple."
-  (let ((key (list fg bg attrs)))
-    (or (gethash key agentty-grid--face-cache)
+  ;; Hot path: this runs once per patched run.  Build a cache KEY without
+  ;; consing when fg/bg are the common small representations (nil, or a
+  ;; 0-255 fixnum) and attrs fits in a byte -- pack all three into ONE
+  ;; fixnum so `gethash' probes on an immediate value (no allocation).
+  ;; Anything outside that envelope (a "#rrggbb" string) falls back to a
+  ;; list key, which is rare and still cached.
+  (let ((key (if (and (or (null fg) (and (integerp fg) (<= 0 fg 255)))
+                      (or (null bg) (and (integerp bg) (<= 0 bg 255)))
+                      (integerp attrs) (<= 0 attrs 255))
+                 ;; 0 => nil sentinel, else (val+1) so nil and 0 differ.
+                 (logior (ash (if fg (1+ fg) 0) 17)
+                         (ash (if bg (1+ bg) 0) 8)
+                         attrs)
+               (list fg bg attrs))))
+    ;; `gethash' default nil is ambiguous with a legitimately-empty face, so
+    ;; the empty face is stored as t and mapped back to nil on read.
+    (let ((hit (gethash key agentty-grid--face-cache '--miss)))
+      (if (not (eq hit '--miss))
+          (if (eq hit t) nil hit)          ; cached (t means empty face -> nil)
         (let* ((inv (/= 0 (logand attrs 32)))
                (fgc (agentty-grid--color fg))
                (bgc (agentty-grid--color bg))
@@ -148,8 +165,8 @@ they stopped, the app's render loop went quiet."
           (when (/= 0 (logand attrs 16)) (setq f (plist-put f :strike-through t)))
           (when (and inv (null fgc) (null bgc))
             (setq f (plist-put f :inverse-video t)))
-          (puthash key f agentty-grid--face-cache)
-          f))))
+          (puthash key (or f t) agentty-grid--face-cache)
+          f)))))
 
 ;;;; op replay (home-relative row patches over live region + frozen history) --
 ;;
@@ -227,27 +244,127 @@ deterministic: normalize the region to end in a newline, then
       (forward-line row))
     (beginning-of-line)))
 
+(defun agentty-grid--ascii-p (s)
+  "Non-nil if string S is pure ASCII.
+A multibyte char encodes to more than one byte, so equal byte- and
+char-counts means every char is single-byte (hence single display column)."
+  (= (string-bytes s) (length s)))
+
+(defconst agentty-grid--max-col 8192
+  "Hard ceiling on a patch's target column.
+A well-formed frame never addresses a column this large; clamping here keeps
+a corrupt run (bad codepoint count upstream, decoder desync) from padding a
+line with tens of thousands of spaces and stalling redisplay.")
+
+(defun agentty-grid--cell-span (bol col end-col)
+  "Map the display-column range [COL, END-COL) on the line at BOL to a cell
+span, honouring wide glyphs.  Returns (BEG EBEG-COL EEND-COL) where BEG..the
+returned end position covers WHOLE characters and:
+  EBEG-COL <= COL          columns the covering glyph occupies before COL
+  EEND-COL >= END-COL      columns the covering glyph occupies after END-COL
+A patch that starts or ends inside a wide glyph thus expands to consume that
+whole glyph; the caller re-pads (COL-EBEG-COL) and (EEND-COL-END-COL) spaces
+so downstream columns are preserved.  `move-to-column' is unusable here: it
+SNAPS PAST an interior column instead of reporting the glyph boundary.
+
+Point is left at the span's END position.  The line is padded with spaces
+first if it is shorter than END-COL."
+  (goto-char bol)
+  (let ((c 0) (beg nil) (ebeg-col nil))
+    ;; walk cells until we've covered END-COL columns, padding a short line
+    (while (< c end-col)
+      (when (eolp) (insert ?\s) (backward-char 1))  ; pad; stay ON the new space
+      (let ((cw (char-width (char-after))))
+        ;; record the start boundary the first time we reach/cross COL
+        (when (and (null beg) (> (+ c cw) col))
+          (setq beg (point) ebeg-col c))
+        (forward-char 1)
+        (setq c (+ c cw))))
+    ;; if COL never got covered (span empty / at EOL) start = end
+    (unless beg (setq beg (point) ebeg-col c))
+    (list beg ebeg-col c)))
+
 (defun agentty-grid--patch (row col text face)
-  "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE."
+  "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE.
+Absolute entry point (used by tests / any non-batch caller)."
   (agentty-grid--goto-line row)
-  (let* ((bol (point))
-         (eol (line-end-position))
-         (have (- eol bol)))
-    ;; pad to COL if the line is short
-    (when (< have col)
-      (goto-char eol) (insert (make-string (- col have) ?\s))
-      (setq eol (line-end-position)))
-    (let* ((beg (+ bol col))
-           (n (length text))
-           (cover (min n (- eol beg))))
-      ;; Insert-then-delete (not delete-then-insert): the line never passes
-      ;; through a shorter intermediate state, so a redisplay that sneaks in
-      ;; mid-batch can never paint a half-empty row — no flicker.  Markers at
-      ;; the boundary (home) are position-stable for this order too.
-      (goto-char beg)
-      (insert text)
-      (when (> cover 0) (delete-region (+ beg n) (+ beg n cover)))
-      (when face (put-text-property beg (+ beg n) 'face face)))))
+  (agentty-grid--patch-here col text face))
+
+(defun agentty-grid--patch-here (col text face)
+  "Overwrite the CURRENT line's columns [COL, COL+len) with TEXT + FACE.
+Point must be at the line's BOL on entry; it is LEFT at BOL on exit so the
+forward-cursor replay can walk to the next row with a relative
+`forward-line'.  Patches never add/remove newlines, so the line structure
+is unchanged."
+  (let ((bol (point))
+        (col (min col agentty-grid--max-col)))  ; clamp corrupt/runaway columns
+    ;; COL and the overwrite span are DISPLAY COLUMNS, not character counts:
+    ;; maya lays the grid out by column and a wide glyph (CJK / some box
+    ;; drawing) is one codepoint but two columns.  Indexing the buffer by
+    ;; character (bol+col) desynchronises after the first wide glyph.
+    ;;
+    ;; Fast path (the overwhelming majority of agent output): if the line's
+    ;; prefix up to COL is plain ASCII, one char == one column and `bol+col'
+    ;; is exact — no width scan.  `skip-chars-forward' over the single-width
+    ;; printable range is a cheap C primitive; if it clears COL columns the
+    ;; prefix is simple.  Only when it doesn't do we fall back to the
+    ;; width-aware `move-to-column' translator (which also handles wide-glyph
+    ;; landing + short-line padding).
+    (let* ((n (length text))
+           (ascii (agentty-grid--ascii-p text))
+           ;; For ASCII text WIDTH == N (one column per char); only compute
+           ;; the width-aware value when we actually need it (wide text).
+           (width (if ascii n (string-width text)))
+           ;; The arithmetic path is valid only when every column we TOUCH
+           ;; — [0, COL+WIDTH) — is single-width, i.e. the buffer prefix is
+           ;; ASCII at least that far (or the line ends first, so the gap is
+           ;; pure padding).  `skip-chars-forward' over the ASCII printable
+           ;; range returns chars skipped == columns covered; if it clears
+           ;; COL+WIDTH (or hits EOL) the span is simple.  A wide glyph in the
+           ;; prefix stops the skip early and routes us to the width path.
+           (skipped (skip-chars-forward "\40-\176" (line-end-position)))
+           (at-eol (eolp))
+           (simple (and ascii (or at-eol (>= skipped (+ col width))))))
+      (goto-char bol)
+      (if simple
+          ;; ── ASCII arithmetic path ──────────────────────────────────────
+          (let* ((eol (line-end-position))
+                 (have (- eol bol)))
+            (when (< have col)
+              (goto-char eol) (insert (make-string (- col have) ?\s))
+              (setq eol (line-end-position)))
+            (let* ((beg (+ bol col))
+                   (cover (min n (- eol beg))))
+              (goto-char beg)
+              (insert text)
+              (when (> cover 0) (delete-region (+ beg n) (+ beg n cover)))
+              (when face (put-text-property beg (+ beg n) 'face face))))
+        ;; ── width-aware path (wide glyphs present) ─────────────────────────
+        ;; Terminal-exact: writing to ANY cell a double-width glyph occupies
+        ;; destroys the WHOLE glyph.  `agentty-grid--cell-span' walks cells to
+        ;; find the position span covering [COL, COL+WIDTH), expanded to whole
+        ;; glyphs, and reports the true column boundaries so we can re-pad the
+        ;; glyph halves that fall outside the patch.
+        (let* ((indent-tabs-mode nil)
+               (target-end (+ col width))
+               (span (agentty-grid--cell-span bol col target-end))
+               (beg (nth 0 span))
+               (ebeg-col (nth 1 span))       ; <= col
+               (eend-col (nth 2 span))       ; >= target-end
+               (end (point)))                ; cell-span left point at span end
+          ;; Replace [beg,end) (ebeg-col..eend-col cols) with
+          ;;   left-pad + text + right-pad  so occupied width stays constant.
+          (delete-region beg end)
+          (goto-char beg)
+          (let ((lpad (- col ebeg-col))       ; glyph cols before the patch
+                (rpad (- eend-col target-end))) ; glyph cols after the patch
+            (when (> lpad 0) (insert (make-string lpad ?\s)))
+            (let ((tbeg (point)))
+              (insert text)
+              (when face (put-text-property tbeg (+ tbeg n) 'face face)))
+            (when (> rpad 0) (insert (make-string rpad ?\s)))))))
+    ;; Restore BOL so the next relative forward-line starts from a line start.
+    (goto-char bol)))
 
 (defun agentty-grid--resize (rows &optional cols)
   "Set the LIVE region to exactly ROWS lines (and ≤ COLS columns).
@@ -272,10 +389,13 @@ strip."
     (when (and cols (> cols 0))
       (goto-char (agentty-grid--home-pos))
       (while (not (eobp))
-        (let ((eol (line-end-position))
-              (cut (+ (point) cols)))
-          (when (> eol cut)
-            (delete-region cut eol)))
+        ;; Truncate to COLS DISPLAY columns (wide glyphs count as two), not
+        ;; COLS characters — char-based cutting split wide glyphs and left
+        ;; lines visually too long/short.
+        (let ((eol (line-end-position)))
+          (move-to-column cols)
+          (when (< (point) eol)
+            (delete-region (point) eol)))
         (forward-line 1)))))
 
 (defun agentty-grid--clear ()
@@ -309,21 +429,57 @@ last history row (oracle-caught off-by-one)."
       (set-marker agentty-grid--home pos)
       (setq agentty-grid--surface (max 0 (- agentty-grid--surface n))))))
 
+(defvar-local agentty-grid--cur-row -1
+  "Row (0-based from home) point currently sits at the start of, or -1.
+Valid only while replaying a maximal RUN of patch ops with no structural
+op (resize/clear/commit) between them: patches never add or remove lines
+(they edit within one line + pad with spaces), so the line structure is
+stable and point can walk FORWARD from the previous patched row instead of
+re-seeking from home every op.  Any structural op resets it to -1.")
+
+(defun agentty-grid--goto-row-fast (row)
+  "Like `agentty-grid--goto-line' but O(delta) when ROW >= the cursor row.
+Relies on `agentty-grid--cur-row'/point being a valid line start from a
+prior patch in the same run.  Falls back to the absolute walk otherwise."
+  (if (and (>= agentty-grid--cur-row 0)
+           (>= row agentty-grid--cur-row)
+           (bolp))
+      ;; Forward-only walk from where we already are.  `forward-line' returns
+      ;; the shortfall; if the region is short, defer to the padding-correct
+      ;; absolute path (rare: only the trailing rows of a growing surface).
+      (let ((short (forward-line (- row agentty-grid--cur-row))))
+        (if (and (zerop short) (bolp))
+            (setq agentty-grid--cur-row row)
+          (agentty-grid--goto-line row)
+          (setq agentty-grid--cur-row row)))
+    (agentty-grid--goto-line row)
+    (setq agentty-grid--cur-row row)))
+
 (defun agentty-grid--replay (ops)
   "Apply the C decoder's OPS to the buffer."
+  (setq agentty-grid--cur-row -1)
   (cl-loop for op across ops do
     (let ((head (aref op 0)))
       (cond
        ((integerp head)                 ; [ROW COL TEXT FACE]
-        (agentty-grid--patch head (aref op 1) (aref op 2)
+        (agentty-grid--goto-row-fast head)
+        (agentty-grid--patch-here (aref op 1) (aref op 2)
                               (let ((tri (aref op 3)))
                                 (and tri (agentty-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
-       ((equal head "resize") (agentty-grid--resize (aref op 1)
+       ((equal head "resize") (setq agentty-grid--cur-row -1)
+                              (agentty-grid--resize (aref op 1)
                                                     (and (> (length op) 2)
                                                          (aref op 2))))
-       ((equal head "clear")  (agentty-grid--clear))
-       ((equal head "commit") (agentty-grid--commit (aref op 1)))))))
+       ((equal head "clear")  (setq agentty-grid--cur-row -1)
+                              (agentty-grid--clear))
+       ((equal head "commit") (setq agentty-grid--cur-row -1)
+                              (agentty-grid--commit (aref op 1)))
+       ;; ["follow" PAYLOAD] -- OSC 5379 extracted by the C decoder in the
+       ;; same pass that decoded the frames (no second scan in Elisp).
+       ((equal head "follow")
+        (when agentty-grid--follow
+          (ignore-errors (funcall agentty-grid--follow (aref op 1)))))))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -336,7 +492,6 @@ last history row (oracle-caught off-by-one)."
               agentty-grid--stat-last (float-time))
         (condition-case err
             (when agentty-grid--term
-              (agentty-grid--maybe-follow bytes)
               (let ((ops (agentty-grid--feed agentty-grid--term bytes)))
                 (setq agentty-grid--stat-ops (+ agentty-grid--stat-ops (length ops)))
                 (when (> (length ops) 0)
@@ -366,6 +521,7 @@ no further batch ever re-ran the fixup — the heartbeat reconciles a
 moment later.  OLD-MAX is the pre-batch end for keep-attached checks;
 from the heartbeat it defaults to the current end."
   (let* ((old-max (or old-max (point-max)))
+         (max (point-max))
          (tails (cl-remove-if-not
                  (lambda (w)
                    (or (>= (window-point w) old-max)
@@ -374,13 +530,22 @@ from the heartbeat it defaults to the current end."
                             ;; window — in a fully-visible buffer every
                             ;; window is trivially "near the end" and a
                             ;; history-parked point would be yanked.
-                            (> (count-lines (point-min) (point-max))
-                               (window-body-height w))
-                            (< (count-lines (window-start w) (point-max))
-                               (+ (window-body-height w) 8)))))
+                            ;;
+                            ;; These use window-relative predicates that are
+                            ;; O(window height), NOT `count-lines' over the
+                            ;; whole buffer — the latter grows with committed
+                            ;; history and made every batch/heartbeat slower
+                            ;; each turn until the panel hung.
+                            ;;
+                            ;; overflow?  buffer-top is scrolled out of view.
+                            (not (pos-visible-in-window-p (point-min) w))
+                            ;; near the tail?  the very end is already on
+                            ;; screen (so we're following, not parked in
+                            ;; history) — O(window), stops at the visible rows.
+                            (pos-visible-in-window-p max w))))
                  (get-buffer-window-list (current-buffer) nil t))))
     (dolist (w tails)
-      (set-window-point w (point-max))
+      (set-window-point w max)
       ;; HARD PIN, MEASURED FROM THE BOTTOM: `recenter -1' asks redisplay
       ;; itself to place point's line on the window's last row — pixel
       ;; accurate, honoring line-spacing, mixed fonts, everything.  The old
@@ -431,7 +596,11 @@ handles tail follow."
           (let ((keep (max (point) home)))
             (when (< keep (point-max))
               (delete-region keep (point-max)))))))
-    (agentty-grid--reconcile-views old-max)))
+    (agentty-grid--reconcile-views old-max)
+    ;; Fresh output landed: (re)arm the self-quiescing reconcile heartbeat so
+    ;; a scroll-frenzy fixup still fires if the stream pauses right now.  When
+    ;; output stops the heartbeat cancels itself after a few quiet beats.
+    (agentty-grid--kick-heartbeat)))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
@@ -442,24 +611,6 @@ handles tail follow."
         (condition-case err
             (agentty-grid--apply-chunks chunks)
           (error (message "agentty-grid replay: %S" err)))))))
-
-
-;;;; OSC 5379 follow-along ------------------------------------------------------
-
-(defvar-local agentty-grid--osc-acc ""
-  "Accumulator for an OSC 5379 payload split across chunks.")
-
-(defun agentty-grid--maybe-follow (bytes)
-  "Extract OSC 5379 payloads (ESC ] 5379 ; ... ST) and hand to the callback."
-  (when agentty-grid--follow
-    (setq agentty-grid--osc-acc (concat agentty-grid--osc-acc bytes))
-    (let ((s agentty-grid--osc-acc))
-      (while (string-match "\e]5379;\\(\\(?:[^\a\e]\\|\e[^\\\\]\\)*\\)\\(\a\\|\e\\\\\\)" s)
-        (let ((payload (match-string 1 s)))
-          (ignore-errors (funcall agentty-grid--follow payload)))
-        (setq s (substring s (match-end 0))))
-      (setq agentty-grid--osc-acc
-            (if (string-match "\e]5379;" s) (substring s (match-beginning 0)) "")))))
 
 (defun agentty-grid--sentinel (proc _event)
   (unless (process-live-p proc)
@@ -706,6 +857,11 @@ overscrolled start is fixed before any frame is drawn."
   ;;   redisplay win for dense buffers).
   (setq-local bidi-paragraph-direction 'left-to-right
               bidi-inhibit-bpa t)
+  ;; The replay path translates maya's DISPLAY columns to buffer positions
+  ;; with `move-to-column'.  A literal TAB would count as up to `tab-width'
+  ;; columns and desync that mapping — maya emits spaces, never tabs, but pin
+  ;; tab-width to 1 so a stray one still maps one cell to one column.
+  (setq-local tab-width 1 indent-tabs-mode nil)
   ;; • font-lock: faces come pre-computed from the wire; fontification
   ;;   machinery is pure overhead here.
   (when (bound-and-true-p font-lock-mode) (font-lock-mode -1))
@@ -742,17 +898,37 @@ overscrolled start is fixed before any frame is drawn."
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
 
 (defvar-local agentty-grid--heartbeat nil
-  "Repeating reconcile timer — the deadlock breaker.
-Every half second it re-runs the same idempotent view reconciliation
-the replay path uses.  If a scroll frenzy ends exactly when the stream
-pauses (no further batch to run the fixup), the heartbeat re-attaches
-a moment later — a wedged view state cannot outlive one beat.  Cheap:
-position arithmetic only, no-op when every window is already correct.")
+  "Reconcile timer — the deadlock breaker.
+Re-runs the same idempotent view reconciliation the replay path uses, so a
+scroll frenzy that ends exactly when the stream pauses (no further batch to
+run the fixup) still gets re-attached a beat later — a wedged view cannot
+outlive it.  It is NOT a perpetual timer: `agentty-grid--kick-heartbeat'
+arms it when a batch lands, and it CANCELS ITSELF after a few quiet beats,
+so an idle panel makes zero timer wakeups (battery / quiescence).")
+
+(defvar-local agentty-grid--hb-idle 0
+  "Consecutive heartbeat ticks with no intervening output batch.")
+
+(defconst agentty-grid--hb-quiet-beats 3
+  "Stop the heartbeat after this many ticks with no new output.")
+
+(defun agentty-grid--kick-heartbeat ()
+  "Note fresh output and ensure the reconcile heartbeat is running.
+Called from the apply path.  Cheap and idempotent: resets the idle count
+and arms a repeating timer only if one is not already live."
+  (setq agentty-grid--hb-idle 0)
+  (unless (timerp agentty-grid--heartbeat)
+    (setq agentty-grid--heartbeat
+          (run-with-timer 0.5 0.5 #'agentty-grid--heartbeat-fn (current-buffer)))))
 
 (defun agentty-grid--heartbeat-fn (buf)
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (when (get-buffer-window buf t)
+      (if (not (get-buffer-window buf t))
+          ;; Hidden: nothing to reconcile and no output to chase — stand down
+          ;; entirely; `--kick-heartbeat' will re-arm when output resumes and
+          ;; the panel is shown again.
+          (agentty-grid--stop-heartbeat)
         (condition-case nil
             (progn
               (agentty-grid--reconcile-views)
@@ -761,7 +937,16 @@ position arithmetic only, no-op when every window is already correct.")
               ;; it back in a quiet pane.
               (dolist (win (get-buffer-window-list buf nil t))
                 (agentty-grid--clamp-scroll win)))
-          (error nil))))))
+          (error nil))
+        ;; Self-quiesce: once the view has been stable for a few beats with no
+        ;; new batch, stop the timer so an idle panel is truly idle.
+        (when (>= (cl-incf agentty-grid--hb-idle) agentty-grid--hb-quiet-beats)
+          (agentty-grid--stop-heartbeat))))))
+
+(defun agentty-grid--stop-heartbeat ()
+  (when (timerp agentty-grid--heartbeat)
+    (cancel-timer agentty-grid--heartbeat))
+  (setq agentty-grid--heartbeat nil))
 
 (defun agentty-grid--on-kill ()
   (agentty-grid--teardown))
@@ -856,10 +1041,10 @@ session living in BUF before starting — there can be only one agentty."
                    :filter #'agentty-grid--filter
                    :sentinel #'agentty-grid--sentinel)))
         (setq agentty-grid--proc proc)
-        (when (timerp agentty-grid--heartbeat)
-          (cancel-timer agentty-grid--heartbeat))
-        (setq agentty-grid--heartbeat
-              (run-with-timer 0.5 0.5 #'agentty-grid--heartbeat-fn buf))
+        ;; No perpetual timer: the heartbeat is armed on demand by
+        ;; `agentty-grid--kick-heartbeat' when output lands, and it cancels
+        ;; itself once the view settles.  Clear any stale one from a restart.
+        (agentty-grid--stop-heartbeat)
         (set-process-query-on-exit-flag proc nil)
         (set-process-coding-system proc 'binary 'binary)
         (ignore-errors (set-process-window-size proc rows cols)))
