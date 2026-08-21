@@ -41,12 +41,26 @@ returns nil cheaply and paints nothing."
 
 ;;;; module loading ------------------------------------------------------------
 
+(defconst agentty-grid--dir
+  (or (and load-file-name (file-name-directory load-file-name))
+      (and buffer-file-name (file-name-directory buffer-file-name))
+      (ignore-errors
+        (file-name-directory (locate-library "agentty-grid.el")))
+      (ignore-errors
+        (file-name-directory (locate-library "agentty-grid"))))
+  "Directory this file was loaded from.  Captured at load time so the compiled
+module (`agentty-grid.so') is found regardless of the running Emacs's
+`default-directory' (which is where the bug was: a require'd file has nil
+`load-file-name', so the old path fell through to a wrong cwd).")
+
 (defun agentty-grid--module-path ()
   "Absolute path to the compiled grid module, or nil if not built."
-  (let* ((dir (file-name-directory (or load-file-name buffer-file-name
-                                       default-directory)))
-         (so (expand-file-name "agentty-grid.so" dir)))
-    (and (file-exists-p so) so)))
+  (let ((dir (or agentty-grid--dir
+                 (ignore-errors
+                   (file-name-directory (locate-library "agentty-grid"))))))
+    (when dir
+      (let ((so (expand-file-name "agentty-grid.so" dir)))
+        (and (file-exists-p so) so)))))
 
 (defun agentty-grid-available-p ()
   "Non-nil when dynamic modules are supported and the module can load."
