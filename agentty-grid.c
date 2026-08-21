@@ -1,24 +1,36 @@
-/* agentty-grid.c — a terminal core for agentty-mode, built like ansi-term
- * but speaking agentty's BINARY GRID frames instead of ANSI.
+/* agentty-grid.c — a FAST ANSI decoder for agentty-mode.
  *
- * The model is a plain terminal:
+ * agentty's inline (AGENTTY_EMACS_GRID=0) output is a small, well-behaved
+ * subset of ANSI — the same stream that renders perfectly in ansi-term:
  *
- *   scrollback ring (SCROLLBACK_MAX rows, oldest evicted)
- *   ┌──────────────────────────────┐
- *   │ row  0 .. scroll_len-1       │  immutable history
- *   ├──────────────────────────────┤
- *   │ screen: rows × cols          │  live, redrawn by frames
- *   └──────────────────────────────┘
+ *     SGR      ESC [ … m        colors / attributes
+ *     CUF      ESC [ n C        cursor forward n (used as padding)
+ *     CUU      ESC [ n A        cursor up n     (rewrite the just-drawn block)
+ *     CUD      ESC [ n B        cursor down n
+ *     EL       ESC [ n K        erase in line (0/1/2)
+ *     CR       \r               column 0
+ *     LF       \n               next line (buffer grows)
+ *     private  ESC [ ? … h/l    sync / cursor / paste — ignored
+ *     OSC      ESC ] … BEL/ST   title, and our own 5379 follow — host peeks
  *
- * The host does exactly what ansi-term does: scrollback is append-only text,
- * and the screen (the last `rows` lines) is re-rendered whole on each repaint.
- * The screen is small, so rewriting it is cheap; there is no per-row diffing,
- * no marker juggling, no scroll bookkeeping.  When frame content overflows the
- * screen, the excess top rows are pushed into scrollback once and stay there.
+ * There is NO absolute cursor addressing and NO scroll region: vertical motion
+ * is only \n (append) and CUU (up, to redraw the current block in place).  So
+ * we DON'T maintain a screen or scrollback at all — we let the Emacs buffer
+ * grow and let Emacs do the scrolling.  This module only translates the byte
+ * stream into a compact list of buffer OPS the host replays at its cursor:
  *
- * COLUMN MODEL (matches maya's build_row_runs):
- *   run.col = column of the first cell; run.len = codepoint count.  agentty's
- *   UI is single-width, so column index and character index coincide.
+ *     ["text" FACE]   insert/overwrite TEXT with FACE (nil = default)
+ *     ["cr"]          move to column 0 of the current line
+ *     ["nl"]          move to next line (create it at eob)
+ *     ["up" N]        move up N lines, same column
+ *     ["down" N]      move down N lines, same column
+ *     ["right" N]     move right N columns (overwriting with spaces at eol)
+ *     ["el" MODE]     erase in line: 0=to-eol 1=to-bol 2=whole line
+ *
+ * FACE is [fg bg attrs] or nil.  Colors: 0..15 basic, 16..255 xterm-256 index
+ * biased by 256, or "#rrggbb".  attrs bitmask matches the host.  The host owns
+ * the cursor, the buffer and scrolling; we own only the parse.  All of the
+ * work is here in C, so it is fast; the host stays a thin replayer.
  */
 
 #define _DEFAULT_SOURCE
@@ -30,239 +42,262 @@
 
 int plugin_is_GPL_compatible;
 
-#define SCROLLBACK_MAX 10000
-#define MAX_STYLES     4096
-
-/* ----------------------------------------------------------------- model -- */
-
-typedef struct { uint32_t ch; uint16_t style; } Cell;
-
-typedef struct { uint8_t kind; uint8_t a, b, c; } GColor;
-
-typedef struct { GColor fg, bg; uint16_t attrs; uint8_t valid; } Style;
-
-/* One in-place cell overwrite the host must mirror into the buffer.  y is the
- * SCREEN row (0..rows-1); it is a screen coordinate, not a scrollback index. */
-typedef struct { int y, x, len, style; } Dmg;
+/* ---- SGR attribute bits (must match the host's face builder) ------------- */
+enum { A_BOLD=1, A_DIM=2, A_ITALIC=4, A_UNDERLINE=8, A_STRIKE=16, A_INVERSE=32 };
 
 typedef struct {
-    int   cols, rows;          /* screen geometry */
-    Cell *screen;              /* rows*cols */
+    /* current pen */
+    int  fg, bg;         /* -1 = default; 0..255 index; or packed rgb+0x1000000 */
+    int  fg_rgb, bg_rgb; /* 24-bit colour when fg/bg == RGB sentinel */
+    int  attrs;
 
-    Cell *ring;                /* SCROLLBACK_MAX * cols, circular */
-    int   ring_start;          /* index of the oldest row */
-    int   scroll_len;          /* rows currently held (<= SCROLLBACK_MAX) */
-    int   evicted;             /* rows dropped off the front (ring full) */
+    /* undecoded byte accumulator (an escape can split across chunks) */
+    unsigned char *acc; size_t acc_len, acc_cap;
 
-    Style styles[MAX_STYLES];
+    /* op output being built for the current feed */
+    emacs_env  *e;
+    emacs_value *ops; size_t ops_len, ops_cap;
 
-    unsigned char *acc;        /* undecoded byte accumulator */
-    size_t acc_len, acc_cap;
-
-    /* damage accumulated since the host last drained it (drain() cleared) */
-    Dmg  *dmg; int dmg_len, dmg_cap;
-    int   scrolled;            /* screen rows pushed to scrollback this batch */
-    int   full_redraw;         /* geometry/clear happened: repaint everything */
-    int   dirty;               /* a frame changed something since last render */
+    /* text run being coalesced before it is flushed as one op */
+    char  *run; size_t run_len, run_cap;
+    int    run_fg, run_bg, run_fg_rgb, run_bg_rgb, run_attrs; /* pen at run start */
+    int    have_run;
 } Term;
 
+#define RGB_SENTINEL 0x1000000
 #define MAX_TERMS 16
 static Term *g_terms[MAX_TERMS];
+static emacs_value Qnil;
 
-static emacs_value Qnil, Qt;
+/* ----------------------------------------------------------------- ops ---- */
 
-/* ------------------------------------------------------------- utilities -- */
-
-static Cell *ring_row(Term *t, int i) {
-    int slot = (t->ring_start + i) % SCROLLBACK_MAX;
-    return t->ring + (size_t)slot * t->cols;
-}
-
-static void ring_push(Term *t, const Cell *row) {
-    int slot;
-    if (t->scroll_len < SCROLLBACK_MAX) {
-        slot = (t->ring_start + t->scroll_len) % SCROLLBACK_MAX;
-        t->scroll_len++;
-    } else {
-        slot = t->ring_start;
-        t->ring_start = (t->ring_start + 1) % SCROLLBACK_MAX;
-        t->evicted++;
+static void op_push(Term *t, emacs_value v) {
+    if (t->ops_len >= t->ops_cap) {
+        t->ops_cap = t->ops_cap ? t->ops_cap * 2 : 64;
+        t->ops = realloc(t->ops, t->ops_cap * sizeof(emacs_value));
     }
-    memcpy(t->ring + (size_t)slot * t->cols, row, (size_t)t->cols * sizeof(Cell));
+    t->ops[t->ops_len++] = v;
 }
 
-static void dmg_push(Term *t, int y, int x, int len, int style) {
-    if (t->dmg_len >= t->dmg_cap) {
-        t->dmg_cap = t->dmg_cap ? t->dmg_cap * 2 : 256;
-        t->dmg = realloc(t->dmg, (size_t)t->dmg_cap * sizeof(Dmg));
+static emacs_value face_value(Term *t, int fg, int bg, int fg_rgb, int bg_rgb, int attrs) {
+    emacs_env *e = t->e;
+    if (fg < 0 && bg < 0 && attrs == 0) return Qnil;
+    emacs_value f, b;
+    if (fg == RGB_SENTINEL) { char h[8]; snprintf(h,sizeof h,"#%06x",fg_rgb&0xffffff); f=e->make_string(e,h,7); }
+    else if (fg >= 0)        f = e->make_integer(e, fg);
+    else                     f = Qnil;
+    if (bg == RGB_SENTINEL) { char h[8]; snprintf(h,sizeof h,"#%06x",bg_rgb&0xffffff); b=e->make_string(e,h,7); }
+    else if (bg >= 0)        b = e->make_integer(e, bg);
+    else                     b = Qnil;
+    emacs_value v[3] = { f, b, e->make_integer(e, attrs) };
+    return e->funcall(e, e->intern(e, "vector"), 3, v);
+}
+
+/* Flush the coalesced text run (if any) as one ["text" FACE] op. */
+static void flush_run(Term *t) {
+    if (!t->have_run || t->run_len == 0) { t->have_run = 0; t->run_len = 0; return; }
+    emacs_env *e = t->e;
+    emacs_value txt = e->make_string(e, t->run, (ptrdiff_t)t->run_len);
+    emacs_value face = face_value(t, t->run_fg, t->run_bg,
+                                  t->run_fg_rgb, t->run_bg_rgb, t->run_attrs);
+    emacs_value pair[2] = { txt, face };
+    op_push(t, e->funcall(e, e->intern(e, "vector"), 2, pair));
+    t->run_len = 0; t->have_run = 0;
+}
+
+static void run_append(Term *t, const char *bytes, size_t n) {
+    if (!t->have_run) {
+        t->have_run = 1; t->run_len = 0;
+        t->run_fg = t->fg; t->run_bg = t->bg;
+        t->run_fg_rgb = t->fg_rgb; t->run_bg_rgb = t->bg_rgb;
+        t->run_attrs = t->attrs;
     }
-    Dmg d = { y, x, len, style };
-    t->dmg[t->dmg_len++] = d;
-}
-
-static void screen_alloc(Term *t, int cols, int rows) {
-    if (cols < 1) cols = 1;
-    if (rows < 1) rows = 1;
-    if (t->cols != cols) {           /* width change invalidates history */
-        free(t->ring);
-        t->ring = calloc((size_t)SCROLLBACK_MAX * cols, sizeof(Cell));
-        t->ring_start = t->scroll_len = 0;
+    if (t->run_len + n > t->run_cap) {
+        size_t cap = t->run_cap ? t->run_cap : 256;
+        while (cap < t->run_len + n) cap *= 2;
+        t->run = realloc(t->run, cap); t->run_cap = cap;
     }
-    free(t->screen);
-    t->screen = calloc((size_t)cols * rows, sizeof(Cell));
-    for (int i = 0; i < cols * rows; ++i) t->screen[i].ch = ' ';
-    t->cols = cols;
-    t->rows = rows;
-    t->full_redraw = 1;
-    t->dirty = 1;
+    memcpy(t->run + t->run_len, bytes, n); t->run_len += n;
 }
 
-/* --------------------------------------------------------- frame decoding -- */
-
-typedef struct { const unsigned char *p, *end; int ok; } Rd;
-
-static uint8_t  rd8 (Rd *r){ if(r->p>=r->end){r->ok=0;return 0;} return *r->p++; }
-static uint16_t rd16(Rd *r){ uint16_t a=rd8(r); uint16_t b=rd8(r); return (uint16_t)(a|(b<<8)); }
-
-static GColor rdcolor(Rd *r) {
-    GColor c = {0,0,0,0};
-    c.kind = rd8(r);
-    if (c.kind == 1 || c.kind == 2) c.a = rd8(r);
-    else if (c.kind == 3) { c.a = rd8(r); c.b = rd8(r); c.c = rd8(r); }
-    return c;
+static void op_sym(Term *t, const char *sym) {
+    flush_run(t);
+    emacs_env *e = t->e;
+    emacs_value s = e->make_string(e, sym, (ptrdiff_t)strlen(sym));
+    op_push(t, e->funcall(e, e->intern(e, "vector"), 1, &s));
 }
 
-/* Push the screen's top `n` rows into scrollback and shift the screen up. */
-static void scroll_up(Term *t, int n) {
-    if (n <= 0) return;
-    if (n > t->rows) n = t->rows;
-    for (int i = 0; i < n; ++i) ring_push(t, t->screen + (size_t)i * t->cols);
-    int keep = t->rows - n;
-    if (keep > 0)
-        memmove(t->screen, t->screen + (size_t)n * t->cols,
-                (size_t)keep * t->cols * sizeof(Cell));
-    for (int i = keep * t->cols; i < t->rows * t->cols; ++i) {
-        t->screen[i].ch = ' '; t->screen[i].style = 0;
-    }
-    t->scrolled += n;
-    t->full_redraw = 1;   /* the whole screen shifted; host redraws it */
-    t->dirty = 1;
+static void op_sym_n(Term *t, const char *sym, int nparam) {
+    flush_run(t);
+    emacs_env *e = t->e;
+    emacs_value v[2] = { e->make_string(e, sym, (ptrdiff_t)strlen(sym)),
+                         e->make_integer(e, nparam) };
+    op_push(t, e->funcall(e, e->intern(e, "vector"), 2, v));
 }
 
-static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
-    Rd r = { buf, buf + len, 1 };
-    if (len < 10) return;
-    rd8(&r);                       /* ver */
-    uint8_t type  = rd8(&r);
-    uint8_t flags = rd8(&r);
-    rd8(&r);                       /* reserved */
-    uint16_t cols = rd16(&r);
-    uint16_t rows = rd16(&r);
-    int16_t  base = (int16_t)rd16(&r);
+/* ------------------------------------------------------------- SGR parse -- */
 
-    if (type == 5 || type == 6) return;           /* Bell / Commit: ignored */
+static const int ANSI16 = 16;
 
-    /* Resize establishes geometry.  Diff/Full carry the CANVAS height in the
-     * header, not the screen height, so they must not resize. */
-    if (!t->screen || (type == 2 && cols >= 1 && rows >= 1))
-        screen_alloc(t, cols ? cols : 80, rows ? rows : 24);
-    if (type == 2) return;
-
-    if (type == 4) {                               /* Clear */
-        for (int i = 0; i < t->rows * t->cols; ++i) {
-            t->screen[i].ch = ' '; t->screen[i].style = 0;
-        }
-        t->full_redraw = 1;
-        t->dirty = 1;
-        return;
-    }
-
-    if (flags & 1) {                               /* style table */
-        uint16_t n = rd16(&r);
-        for (int k = 0; k < n && r.ok; ++k) {
-            uint16_t id = rd16(&r);
-            GColor fg = rdcolor(&r), bg = rdcolor(&r);
-            uint16_t attrs = rd16(&r);
-            if (id < MAX_STYLES) {
-                t->styles[id].fg = fg; t->styles[id].bg = bg;
-                t->styles[id].attrs = attrs; t->styles[id].valid = 1;
-            }
+static void sgr(Term *t, const int *p, int np) {
+    if (np == 0) { t->fg = t->bg = -1; t->attrs = 0; return; }
+    for (int i = 0; i < np; ++i) {
+        int c = p[i];
+        switch (c) {
+            case 0:  t->fg = t->bg = -1; t->attrs = 0; break;
+            case 1:  t->attrs |= A_BOLD; break;
+            case 2:  t->attrs |= A_DIM; break;
+            case 3:  t->attrs |= A_ITALIC; break;
+            case 4:  t->attrs |= A_UNDERLINE; break;
+            case 7:  t->attrs |= A_INVERSE; break;
+            case 9:  t->attrs |= A_STRIKE; break;
+            case 21: case 22: t->attrs &= ~(A_BOLD|A_DIM); break;
+            case 23: t->attrs &= ~A_ITALIC; break;
+            case 24: t->attrs &= ~A_UNDERLINE; break;
+            case 27: t->attrs &= ~A_INVERSE; break;
+            case 29: t->attrs &= ~A_STRIKE; break;
+            case 39: t->fg = -1; break;
+            case 49: t->bg = -1; break;
+            default:
+                if (c >= 30 && c <= 37) t->fg = c - 30;
+                else if (c >= 40 && c <= 47) t->bg = c - 40;
+                else if (c >= 90 && c <= 97) t->fg = c - 90 + 8;
+                else if (c >= 100 && c <= 107) t->bg = c - 100 + 8;
+                else if (c == 38 || c == 48) {
+                    int is_fg = (c == 38);
+                    if (i + 1 < np && p[i+1] == 5 && i + 2 < np) {
+                        int idx = p[i+2]; i += 2;
+                        if (is_fg) t->fg = idx; else t->bg = idx;
+                    } else if (i + 1 < np && p[i+1] == 2 && i + 4 < np) {
+                        int rgb = (p[i+2]<<16)|(p[i+3]<<8)|p[i+4]; i += 4;
+                        if (is_fg) { t->fg = RGB_SENTINEL; t->fg_rgb = rgb; }
+                        else       { t->bg = RGB_SENTINEL; t->bg_rgb = rgb; }
+                    }
+                }
         }
     }
-
-    uint16_t nruns = rd16(&r);
-    for (int k = 0; k < nruns && r.ok; ++k) {
-        uint16_t row  = rd16(&r);
-        uint16_t col  = rd16(&r);
-        uint16_t rlen = rd16(&r);
-        uint16_t sty  = rd16(&r);
-        int y = base + row;
-        if (y >= t->rows) { scroll_up(t, y - t->rows + 1); y = t->rows - 1; }
-        int x = col, x0 = col;
-        for (int i = 0; i < rlen && r.ok; ++i) {
-            uint32_t cp; unsigned char lead = rd8(&r);
-            int nb = (lead < 0x80) ? 1 : (lead < 0xE0) ? 2 : (lead < 0xF0) ? 3 : 4;
-            if (nb == 1) cp = lead;
-            else { cp = lead & (0xFF >> (nb + 1));
-                   for (int b = 1; b < nb; ++b) cp = (cp << 6) | (rd8(&r) & 0x3F); }
-            if (y >= 0 && y < t->rows && x >= 0 && x < t->cols) {
-                Cell *c = &t->screen[(size_t)y * t->cols + x];
-                c->ch = cp ? cp : ' ';
-                c->style = sty;
-            }
-            ++x;
-        }
-        /* Record the overwritten span so the host can patch exactly these
-         * cells in place — this is ansi-term's overwrite, decoded. */
-        if (y >= 0 && y < t->rows && x > x0) {
-            if (x0 < 0) x0 = 0;
-            if (x > t->cols) x = t->cols;
-            if (x > x0) dmg_push(t, y, x0, x - x0, sty);
-        }
-    }
-    t->dirty = 1;
+    (void)ANSI16;
 }
 
-/* Scan the accumulator for complete APC frames (ESC _ G ... ESC \). */
-static void drain(Term *t) {
-    t->dmg_len = 0;            /* damage is per-drain; host consumes it after */
-    t->scrolled = 0;
-    size_t i = 0, consumed = 0;
-    while (i + 3 <= t->acc_len) {
-        if (!(t->acc[i] == 0x1b && t->acc[i+1] == '_' && t->acc[i+2] == 'G')) { ++i; continue; }
-        size_t j = i + 3, stop = 0;
-        while (j + 1 < t->acc_len) {
-            if (t->acc[j] == 0x1b && t->acc[j+1] == '\\') { stop = j; break; }
-            ++j;
+/* Parse a CSI body (params + final byte) at acc[start..]; return bytes used,
+ * or 0 if the sequence is incomplete (need more input). */
+static size_t handle_csi(Term *t, const unsigned char *s, size_t len) {
+    /* s points just after ESC[.  Optional '?'/'>' private prefix, digits and
+     * ';' params, then a final byte in @..~ . */
+    size_t i = 0;
+    int priv = 0;
+    if (i < len && (s[i]=='?'||s[i]=='>'||s[i]=='=')) { priv = s[i]; ++i; }
+    int params[32]; int np = 0; int cur = 0; int have = 0;
+    while (i < len) {
+        unsigned char b = s[i];
+        if (b >= '0' && b <= '9') { cur = cur*10 + (b-'0'); have = 1; ++i; }
+        else if (b == ';') { if (np < 32) params[np++] = have?cur:0; cur=0; have=0; ++i; }
+        else if (b >= 0x20 && b <= 0x2f) { ++i; }   /* intermediate */
+        else break;
+    }
+    if (i >= len) return 0;                          /* no final byte yet */
+    if (np < 32) { int last = have ? cur : (np == 0 ? -1 : 0); params[np++] = last; }
+    unsigned char final = s[i++];
+
+    if (priv) return i;                              /* ?25l, ?2026h, etc: ignore */
+
+    int n0 = (np >= 1 && params[0] >= 0) ? params[0] : 0;
+    switch (final) {
+        case 'm': {
+            int pp[32]; int c = 0;
+            for (int k = 0; k < np; ++k) pp[c++] = params[k] < 0 ? 0 : params[k];
+            sgr(t, pp, c);
+            break;
         }
-        if (!stop) break;                          /* partial frame */
-        apply_frame(t, t->acc + i + 3, stop - (i + 3));
-        i = stop + 2;
-        consumed = i;
+        case 'C': op_sym_n(t, "right", n0 > 0 ? n0 : 1); break;
+        case 'A': op_sym_n(t, "up",    n0 > 0 ? n0 : 1); break;
+        case 'B': op_sym_n(t, "down",  n0 > 0 ? n0 : 1); break;
+        case 'D': op_sym_n(t, "left",  n0 > 0 ? n0 : 1); break;
+        case 'K': op_sym_n(t, "el", (np>=1 && params[0]>0) ? params[0] : 0); break;
+        case 'G': op_sym_n(t, "col", n0 > 0 ? n0 - 1 : 0); break;
+        /* H/f (absolute) — agentty inline doesn't use these; ignore safely */
+        default: break;
     }
-    if (consumed) {
-        memmove(t->acc, t->acc + consumed, t->acc_len - consumed);
-        t->acc_len -= consumed;
+    return i;
+}
+
+/* OSC: ESC ] … (BEL | ESC \).  We don't act on it here (the host peeks the raw
+ * bytes for its private 5379 follow-along); just consume it. */
+static size_t handle_osc(const unsigned char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == 0x07) return i + 1;
+        if (s[i] == 0x1b && i + 1 < len && s[i+1] == '\\') return i + 2;
+        if (s[i] == 0x1b) return 0;                  /* maybe start of ST split */
+        ++i;
     }
+    return 0;                                         /* incomplete */
+}
+
+/* Consume one ESC-introduced sequence at acc[0..].  Return bytes used, or 0 if
+ * incomplete (leave it in the accumulator for the next chunk). */
+static size_t handle_escape(Term *t, const unsigned char *s, size_t len) {
+    if (len < 2) return 0;
+    switch (s[1]) {
+        case '[': { size_t u = handle_csi(t, s + 2, len - 2); return u ? u + 2 : 0; }
+        case ']': { size_t u = handle_osc(s + 2, len - 2); return u ? u + 2 : 0; }
+        case 'P': case '_': case '^': {              /* DCS/APC/PM: skip to ST */
+            size_t u = handle_osc(s + 2, len - 2); return u ? u + 2 : 0;
+        }
+        case '=': case '>': return 2;                /* keypad mode: ignore */
+        case '(': case ')': return (len >= 3) ? 3 : 0; /* charset: ignore */
+        default: return 2;                           /* ESC x: ignore one */
+    }
+}
+
+static void feed_bytes(Term *t, const unsigned char *buf, size_t len) {
+    /* append to accumulator */
+    if (t->acc_len + len > t->acc_cap) {
+        size_t cap = t->acc_cap ? t->acc_cap : 8192;
+        while (cap < t->acc_len + len) cap *= 2;
+        t->acc = realloc(t->acc, cap); t->acc_cap = cap;
+    }
+    memcpy(t->acc + t->acc_len, buf, len); t->acc_len += len;
+
+    size_t i = 0;
+    while (i < t->acc_len) {
+        unsigned char b = t->acc[i];
+        if (b == 0x1b) {
+            size_t used = handle_escape(t, t->acc + i, t->acc_len - i);
+            if (used == 0) break;                    /* incomplete: keep tail */
+            i += used;
+        } else if (b == '\r') { op_sym(t, "cr"); ++i; }
+        else if (b == '\n')   { op_sym(t, "nl"); ++i; }
+        else if (b == 0x07)   { ++i; }               /* bell */
+        else if (b == '\t')   { run_append(t, "        ", 8); ++i; }
+        else if (b < 0x20)    { ++i; }               /* other C0: drop */
+        else {
+            /* a run of printable UTF-8 up to the next control/ESC */
+            size_t j = i;
+            while (j < t->acc_len && t->acc[j] >= 0x20 && t->acc[j] != 0x7f) ++j;
+            run_append(t, (const char *)t->acc + i, j - i);
+            i = j;
+        }
+    }
+    flush_run(t);
+    /* keep any unconsumed tail (a split escape) at the front */
+    if (i > 0) { memmove(t->acc, t->acc + i, t->acc_len - i); t->acc_len -= i; }
 }
 
 /* --------------------------------------------------------------- exports -- */
 
 static intmax_t as_int(emacs_env *e, emacs_value v) { return e->extract_integer(e, v); }
-
 static Term *term_of(emacs_env *e, emacs_value v) {
     int h = (int)as_int(e, v);
     return (h >= 0 && h < MAX_TERMS) ? g_terms[h] : NULL;
 }
 
 static emacs_value F_new(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    int cols = (int)as_int(e, a[0]), rows = (int)as_int(e, a[1]);
+    (void)n; (void)a; (void)d;
     for (int h = 0; h < MAX_TERMS; ++h) {
         if (g_terms[h]) continue;
         Term *t = calloc(1, sizeof(Term));
-        t->cols = 0;
-        screen_alloc(t, cols, rows);
+        t->fg = t->bg = -1;
         g_terms[h] = t;
         return e->make_integer(e, h);
     }
@@ -274,11 +309,12 @@ static emacs_value F_free(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     int h = (int)as_int(e, a[0]);
     if (h < 0 || h >= MAX_TERMS || !g_terms[h]) return Qnil;
     Term *t = g_terms[h];
-    free(t->screen); free(t->ring); free(t->acc); free(t->dmg); free(t);
+    free(t->acc); free(t->ops); free(t->run); free(t);
     g_terms[h] = NULL;
-    return Qt;
+    return e->intern(e, "t");
 }
 
+/* (agentty-grid--feed H STRING) -> vector of ops (see file header). */
 static emacs_value F_feed(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     (void)n; (void)d;
     Term *t = term_of(e, a[0]);
@@ -286,203 +322,19 @@ static emacs_value F_feed(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     ptrdiff_t len = 0;
     if (!e->copy_string_contents(e, a[1], NULL, &len)) return Qnil;
     size_t nb = len > 0 ? (size_t)(len - 1) : 0;
+    unsigned char *buf = NULL;
     if (nb) {
-        if (t->acc_len + nb > t->acc_cap) {
-            size_t cap = t->acc_cap ? t->acc_cap : 8192;
-            while (cap < t->acc_len + nb) cap *= 2;
-            t->acc = realloc(t->acc, cap); t->acc_cap = cap;
-        }
-        e->copy_string_contents(e, a[1], (char *)t->acc + t->acc_len, &len);
-        t->acc_len += nb;
-    }
-    drain(t);
-    return t->dirty ? Qt : Qnil;
-}
-
-static emacs_value F_resize(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    if (!t) return Qnil;
-    screen_alloc(t, (int)as_int(e, a[1]), (int)as_int(e, a[2]));
-    return Qt;
-}
-
-/* (agentty-grid--scroll-len H) -> rows currently in the scrollback ring. */
-static emacs_value F_scroll_len(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    return e->make_integer(e, t ? t->scroll_len : 0);
-}
-
-/* (agentty-grid--screen-rows H) -> the screen height. */
-static emacs_value F_screen_rows(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    return e->make_integer(e, t ? t->rows : 0);
-}
-
-/* (agentty-grid--evicted H) -> rows dropped off the FRONT of the ring. */
-static emacs_value F_evicted(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    return e->make_integer(e, t ? t->evicted : 0);
-}
-
-/* Row `i` of the whole terminal: scrollback first, then the screen. */
-static const Cell *row_at(Term *t, int i) {
-    if (i < 0) return NULL;
-    if (i < t->scroll_len) return ring_row(t, i);
-    i -= t->scroll_len;
-    if (i >= t->rows) return NULL;
-    return t->screen + (size_t)i * t->cols;
-}
-
-static emacs_value color_lisp(emacs_env *e, GColor c) {
-    switch (c.kind) {
-        case 1: return e->make_integer(e, c.a);
-        case 2: return e->make_integer(e, 256 + c.a);
-        case 3: { char hex[8];
-                  snprintf(hex, sizeof hex, "#%02x%02x%02x", c.a, c.b, c.c);
-                  return e->make_string(e, hex, (ptrdiff_t)strlen(hex)); }
-        default: return Qnil;
-    }
-}
-
-/* Render one row's cells [0,width) into UTF-8 at text+*tp and push face spans
- * (offsets relative to `base_off`).  Returns the character count emitted. */
-static int emit_row(emacs_env *e, Term *t, const Cell *row, int width,
-                    char *text, size_t *tp, int base_off,
-                    emacs_value *spans, size_t *ns, size_t span_cap) {
-    int char_pos = base_off, x = 0;
-    while (x < width) {
-        uint16_t st = row ? row[x].style : 0;
-        int beg = char_pos, rx = x;
-        while (rx < width && (row ? row[rx].style : 0) == st) {
-            uint32_t cp = (row && row[rx].ch) ? row[rx].ch : ' ';
-            if (cp < 0x80) text[(*tp)++] = (char)cp;
-            else if (cp < 0x800) { text[(*tp)++]=(char)(0xC0|(cp>>6)); text[(*tp)++]=(char)(0x80|(cp&0x3F)); }
-            else if (cp < 0x10000){ text[(*tp)++]=(char)(0xE0|(cp>>12)); text[(*tp)++]=(char)(0x80|((cp>>6)&0x3F)); text[(*tp)++]=(char)(0x80|(cp&0x3F)); }
-            else { text[(*tp)++]=(char)(0xF0|(cp>>18)); text[(*tp)++]=(char)(0x80|((cp>>12)&0x3F)); text[(*tp)++]=(char)(0x80|((cp>>6)&0x3F)); text[(*tp)++]=(char)(0x80|(cp&0x3F)); }
-            ++char_pos; ++rx;
-        }
-        if (st && st < MAX_STYLES && t->styles[st].valid && *ns < span_cap) {
-            Style *s = &t->styles[st];
-            spans[*ns*5+0] = e->make_integer(e, beg);
-            spans[*ns*5+1] = e->make_integer(e, char_pos);
-            spans[*ns*5+2] = color_lisp(e, s->fg);
-            spans[*ns*5+3] = color_lisp(e, s->bg);
-            spans[*ns*5+4] = e->make_integer(e, s->attrs);
-            ++*ns;
-        }
-        x = rx;
-    }
-    return char_pos - base_off;
-}
-
-static int row_width(Term *t, const Cell *row) {
-    int last = -1;
-    if (row) for (int x = 0; x < t->cols; ++x)
-        if ((row[x].ch && row[x].ch != ' ') || row[x].style) last = x;
-    return last + 1;
-}
-
-/* (agentty-grid--render H TOP HEIGHT) -> [TEXT SPANS]
- *
- * TEXT  = rows [TOP, TOP+HEIGHT) joined by \n (trailing spaces trimmed).
- * SPANS = flat vector [beg end fg bg attrs ...] in TEXT character offsets.
- * Used for the initial paint, scrollback appends, and full redraws. */
-static emacs_value F_render(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    if (!t) return Qnil;
-    int top = (int)as_int(e, a[1]);
-    int h   = (int)as_int(e, a[2]);
-    int total = t->scroll_len + t->rows;
-    if (top < 0) top = 0;
-    if (h < 1) h = 1;
-    if (top + h > total) h = total - top;
-    if (h < 1) return Qnil;
-
-    size_t cap = (size_t)h * ((size_t)t->cols * 4 + 1) + 8;
-    char *text = malloc(cap);
-    size_t tp = 0; int char_pos = 0;
-    size_t span_cap = (size_t)h * t->cols + 8;
-    emacs_value *spans = malloc(span_cap * 5 * sizeof(emacs_value));
-    size_t ns = 0;
-
-    for (int i = 0; i < h; ++i) {
-        const Cell *row = row_at(t, top + i);
-        char_pos += emit_row(e, t, row, row_width(t, row),
-                             text, &tp, char_pos, spans, &ns, span_cap);
-        if (i + 1 < h) { text[tp++] = '\n'; ++char_pos; }
+        buf = malloc(nb + 1);
+        e->copy_string_contents(e, a[1], (char *)buf, &len);
     }
 
-    emacs_value etext = e->make_string(e, text, (ptrdiff_t)tp);
-    free(text);
-    emacs_value evspans = e->funcall(e, e->intern(e, "vector"),
-                                     (ptrdiff_t)(ns * 5), spans);
-    free(spans);
-    emacs_value out[2] = { etext, evspans };
-    return e->funcall(e, e->intern(e, "vector"), 2, out);
-}
+    t->e = e; t->ops_len = 0;
+    if (nb) feed_bytes(t, buf, nb);
+    free(buf);
 
-/* (agentty-grid--damage H) -> [FULL SCROLLED [y TEXT SPANS] ...]
- *
- * FULL     = t: the host should re-render the whole screen (geometry/clear/
- *            scroll happened); the per-row list is empty in that case.
- * SCROLLED = screen rows pushed into scrollback since the last drain.
- * Each remaining element patches SCREEN row y IN PLACE: TEXT is exactly
- * `cols` characters wide (space-padded), SPANS are face runs within it.
- * This is ansi-term's overwrite, one buffer line at a time. */
-static emacs_value F_damage(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
-    (void)n; (void)d;
-    Term *t = term_of(e, a[0]);
-    if (!t) return Qnil;
-
-    emacs_value full = t->full_redraw ? Qt : Qnil;
-    emacs_value scrolled = e->make_integer(e, t->scrolled);
-
-    /* collect distinct damaged screen rows (small: a few per frame) */
-    int nrows = 0;
-    int *rows = NULL;
-    if (!t->full_redraw && t->dmg_len) {
-        char *seen = calloc(t->rows, 1);
-        rows = malloc((size_t)t->rows * sizeof(int));
-        for (int i = 0; i < t->dmg_len; ++i) {
-            int y = t->dmg[i].y;
-            if (y >= 0 && y < t->rows && !seen[y]) { seen[y] = 1; rows[nrows++] = y; }
-        }
-        free(seen);
-    }
-
-    size_t nout = 2 + (size_t)nrows;
-    emacs_value *out = malloc(nout * sizeof(emacs_value));
-    out[0] = full; out[1] = scrolled;
-
-    for (int k = 0; k < nrows; ++k) {
-        int y = rows[k];
-        const Cell *row = t->screen + (size_t)y * t->cols;
-        size_t cap = (size_t)t->cols * 4 + 8;
-        char *text = malloc(cap); size_t tp = 0; size_t ns = 0;
-        size_t span_cap = (size_t)t->cols + 4;
-        emacs_value *spans = malloc(span_cap * 5 * sizeof(emacs_value));
-        /* full width so the buffer line keeps its columns for overwrite */
-        emit_row(e, t, row, t->cols, text, &tp, 0, spans, &ns, span_cap);
-        emacs_value etext = e->make_string(e, text, (ptrdiff_t)tp);
-        emacs_value evspans = e->funcall(e, e->intern(e, "vector"),
-                                         (ptrdiff_t)(ns * 5), spans);
-        free(text); free(spans);
-        emacs_value tri[3] = { e->make_integer(e, y), etext, evspans };
-        out[2 + k] = e->funcall(e, e->intern(e, "vector"), 3, tri);
-    }
-    free(rows);
-
-    /* damage consumed */
-    t->full_redraw = 0; t->scrolled = 0; t->dmg_len = 0; t->dirty = 0;
-
-    emacs_value res = e->funcall(e, e->intern(e, "vector"), (ptrdiff_t)nout, out);
-    free(out);
-    return res;
+    emacs_value vec = e->funcall(e, e->intern(e, "vector"),
+                                 (ptrdiff_t)t->ops_len, t->ops);
+    return vec;
 }
 
 /* ---------------------------------------------------------------- module -- */
@@ -498,17 +350,10 @@ static void bind(emacs_env *e, const char *name, ptrdiff_t lo, ptrdiff_t hi,
 int emacs_module_init(struct emacs_runtime *rt) {
     emacs_env *e = rt->get_environment(rt);
     Qnil = e->make_global_ref(e, e->intern(e, "nil"));
-    Qt   = e->make_global_ref(e, e->intern(e, "t"));
 
-    bind(e, "agentty-grid--new",        2, 2, F_new,        "Create a terminal (COLS ROWS).");
-    bind(e, "agentty-grid--free",       1, 1, F_free,       "Destroy a terminal.");
-    bind(e, "agentty-grid--feed",       2, 2, F_feed,       "Feed bytes; non-nil if the display changed.");
-    bind(e, "agentty-grid--resize",     3, 3, F_resize,     "Resize (COLS ROWS).");
-    bind(e, "agentty-grid--scroll-len",  1, 1, F_scroll_len,  "Rows in the scrollback ring.");
-    bind(e, "agentty-grid--screen-rows", 1, 1, F_screen_rows, "Screen height in rows.");
-    bind(e, "agentty-grid--evicted",     1, 1, F_evicted,     "Rows dropped off the ring front.");
-    bind(e, "agentty-grid--render",     3, 3, F_render,     "Render [TOP,TOP+HEIGHT) -> [TEXT SPANS].");
-    bind(e, "agentty-grid--damage",     1, 1, F_damage,     "Damage since last drain -> [FULL SCROLLED [y TEXT SPANS]...].");
+    bind(e, "agentty-grid--new",  0, 0, F_new,  "Create an ANSI decoder; returns a handle.");
+    bind(e, "agentty-grid--free", 1, 1, F_free, "Destroy a decoder (H).");
+    bind(e, "agentty-grid--feed", 2, 2, F_feed, "Feed bytes (H STRING) -> vector of buffer ops.");
 
     emacs_value feat = e->intern(e, "agentty-grid-module");
     e->funcall(e, e->intern(e, "provide"), 1, &feat);
