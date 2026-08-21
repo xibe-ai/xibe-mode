@@ -577,9 +577,14 @@ overscrolled start is fixed before any frame is drawn."
                       (goto-char (point-max))
                       (skip-chars-backward " \t\n")
                       (line-end-position)))
+           ;; rows that FULLY fit, in pixels (honors line-spacing — the
+           ;; char-height-derived window-body-height overstates capacity
+           ;; and clips the last row; same fix as the explorer clamp)
+           (rows (max 1 (/ (window-body-height win t)
+                           (with-selected-window win (default-line-height)))))
            (max-start (save-excursion
                         (goto-char eff-end)
-                        (forward-line (- (1- (window-body-height win))))
+                        (forward-line (- (1- rows)))
                         (line-beginning-position))))
       (when (> (window-start win) max-start)
         (set-window-start win max-start t)

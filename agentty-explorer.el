@@ -487,11 +487,18 @@ edge has no structural limit (the top is clamped by point-min
 itself); this imposes the missing limit for the tree."
   (when (and (window-live-p win)
              (eq (window-buffer win) (current-buffer)))
-    (let ((max-start
-           (save-excursion
-             (goto-char (point-max))
-             (forward-line (- (1- (window-body-height win))))
-             (line-beginning-position))))
+    ;; Rows that FULLY fit, in pixels: window-body-height (in lines) is
+    ;; derived from the default char height and OVERSTATES capacity when
+    ;; line-spacing is set (the user's init adds 2px/row) — the clamp then
+    ;; forbade the last notch of scroll and the final row stayed clipped.
+    ;; default-line-height honors line-spacing.
+    (let* ((rows (max 1 (/ (window-body-height win t)
+                           (with-selected-window win (default-line-height)))))
+           (max-start
+            (save-excursion
+              (goto-char (point-max))
+              (forward-line (- (1- rows)))
+              (line-beginning-position))))
       (when (> (window-start win) max-start)
         (set-window-start win max-start t)
         (set-window-vscroll win 0)))))
