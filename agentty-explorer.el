@@ -547,11 +547,14 @@ a fling is allowed and settles back within a beat of the gesture
 ending — elastic, like a native tree view."
   (when (and (window-live-p win)
              (eq (window-buffer win) (current-buffer)))
-    (if (not (and (agentty-explorer--scroll-quiet-p)
-                  (zerop (window-vscroll win))))
+    (if (not (agentty-explorer--scroll-quiet-p))
         ;; gesture in flight: don't touch the window — but ARM the settle
-        ;; pulse so the overscroll can't persist once the gesture ends
-        ;; (without it, nothing may redisplay a quiet tree again).
+        ;; pulse so the overscroll can't persist once the gesture ends.
+        ;; NOTE the gate is wheel-quiet ONLY: gating on zero vscroll too
+        ;; deadlocked — pixel-scroll flings END with residual vscroll
+        ;; parked nonzero, so the clamp thought a gesture was in flight
+        ;; forever and the settle loop re-armed eternally (the same
+        ;; residual-vscroll trap as the tail re-attach).
         (agentty-explorer--arm-settle)
       (let* ((lh (+ (frame-char-height (window-frame win))
                   ;; line-spacing adds per-row pixels (buffer-local or
@@ -569,7 +572,11 @@ ending — elastic, like a native tree view."
                 (forward-line (- (1- rows)))
                 (line-beginning-position))))
         (when (> (window-start win) max-start)
-          (set-window-start win max-start t))))))
+          (set-window-start win max-start t))
+        ;; residual pixel vscroll shifts content visually even after
+        ;; window-start is correct — clear it at rest.
+        (unless (zerop (window-vscroll win t))
+          (set-window-vscroll win 0 t))))))
 
 ;;;; entry points (stable API used by agentty-layout) --------------------------
 

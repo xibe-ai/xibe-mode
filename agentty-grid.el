@@ -662,10 +662,11 @@ visible bounce, and pixel-scroll could slip past it.  Here the
 overscrolled start is fixed before any frame is drawn."
   (when (and (window-live-p win)
              (eq (window-buffer win) (current-buffer))
-             ;; gesture-aware: never correct mid-wheel/mid-animation —
-             ;; overscroll during a fling settles back once quiet.
-             (agentty-grid--wheel-quiet-p)
-             (zerop (window-vscroll win)))
+             ;; gesture-aware: never correct mid-wheel.  Wheel-quiet ONLY —
+             ;; pixel-scroll flings END with residual nonzero vscroll, so a
+             ;; zero-vscroll gate reads as "gesture forever" and the clamp
+             ;; never fires (the residual-vscroll trap, third occurrence).
+             (agentty-grid--wheel-quiet-p))
     (let* ((eff-end (save-excursion
                       (goto-char (point-max))
                       (skip-chars-backward " \t\n")
