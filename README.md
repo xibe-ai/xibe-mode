@@ -164,6 +164,7 @@ itself, agentty-mode just wraps Emacs around it.
 | `agentty-lines.el`      | Hybrid relative/absolute line numbers           |
 | `agentty-keys.el`       | The Zed-style keymap (single owner)             |
 | `agentty-theme.el`      | Tabs, block cursor, modeline, chrome polish     |
+| `agentty-colors.el`     | 31 color themes + live switcher / cycle keys    |
 | `tests-oracle.el`       | Grid replay fuzzer (reference-model diff)       |
 
 Each module owns exactly one concern and `provide`s itself; nothing re-derives

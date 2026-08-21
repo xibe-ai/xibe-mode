@@ -42,6 +42,7 @@
 (require 'agentty-search)
 (require 'agentty-lines)
 (require 'agentty-theme)
+(require 'agentty-colors)
 (require 'agentty-keys)
 
 (defgroup agentty nil
@@ -91,6 +92,7 @@
       (progn
         (agentty-workspace-ensure)
         (agentty-theme-apply)
+        (when agentty-color-theme (agentty-colors-apply))
         (agentty-lines-mode 1)
         (add-hook 'find-file-hook #'agentty--after-find-file)
         (add-hook 'agentty-workspace-change-hook #'agentty--watch-workspace)
@@ -107,6 +109,7 @@
     (agentty-layout-hide 'explorer)
     (agentty-layout-hide 'agent)
     (agentty-lines-mode -1)
+    (agentty-colors-restore)
     (agentty-theme-restore)))
 
 ;;;###autoload

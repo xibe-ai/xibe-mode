@@ -28,6 +28,10 @@ windows: your editor buffers never open inside them.
 | `C-\`     | Toggle agent panel                            |
 | `C-S-e`   | Reveal current file in Explorer               |
 | `C-c a l` | Toggle hybrid/absolute line numbers           |
+| `C-c a T` | Pick a color theme (completing-read)          |
+| `C-c a ]` | Next color theme                              |
+| `C-c a [` | Previous color theme                          |
+| `C-c a R` | Random color theme                            |
 | `C-c a s` | Send region to the agent                      |
 | `C-c a d` | Send current defun to the agent               |
 | `C-c a f` | Reference current file in the agent           |
@@ -149,10 +153,19 @@ Explorer, finder, search, and the agent all re-scope to it.
 (setq agentty-tabs t
       agentty-minimal-modeline t
       agentty-block-cursor t
+      agentty-color-theme 'tokyo-night    ; one of 31 (nil = inherit yours)
       agentty-ui-font-scale 0.9          ; whole UI font size (1.0 = off)
       agentty-lines-relative t
       agentty-editor-truncate-lines t   ; no line wrap in editor buffers
       agentty-editor-text-scale 0)      ; EXTRA editor-only step on top of UI scale
+
+;; 31 built-in color themes cover the whole UI (editor, gutter, modeline, tabs,
+;; Explorer, syntax).  Switch live with C-c a ] / [ (cycle), C-c a T (pick),
+;; C-c a R (random) — or M-x agentty-theme-pick.  A few of them:
+;;   tokyo-night  catppuccin-mocha  gruvbox-dark  nord  dracula  kanagawa
+;;   rose-pine  everforest-dark  ayu-dark  oxocarbon  synthwave  cyberpunk
+;;   matrix  monokai-pro  github-dark  … plus light: catppuccin-latte,
+;;   github-light, solarized-light, rose-pine-dawn.
 
 ;; Search
 (setq agentty-search-rg-args '("--smart-case" "--hidden" "--glob" "!.git/"))

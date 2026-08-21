@@ -14,6 +14,10 @@
     (define-key m (kbd "C-S-o")     #'agentty-goto-symbol)        ; Zed: Cmd-Shift-O
     (define-key m (kbd "C-S-b")     #'agentty-switch-buffer)      ; buffer switcher
     (define-key m (kbd "C-c a l")   #'agentty-lines-toggle-relative) ; hybrid↔absolute
+    (define-key m (kbd "C-c a T")   #'agentty-theme-pick)         ; pick a color theme
+    (define-key m (kbd "C-c a ]")   #'agentty-theme-next)         ; next theme
+    (define-key m (kbd "C-c a [")   #'agentty-theme-previous)     ; previous theme
+    (define-key m (kbd "C-c a R")   #'agentty-theme-random)       ; surprise me
     (define-key m (kbd "C-b")       #'agentty-explorer-toggle)    ; Zed: Cmd-B
     (define-key m (kbd "C-\\")      #'agentty-toggle)       ; agent panel
     (define-key m (kbd "C-S-e")     #'agentty-explorer-reveal)    ; reveal in tree
