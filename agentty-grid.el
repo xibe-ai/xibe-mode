@@ -242,11 +242,12 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       (when (zerop (forward-line crow))
         (forward-char (min ccol (max 0 (- (line-end-position) (point)))))
         (setq cursor-type (if (zerop cvis) nil 'box))))
-    ;; 5. Keep the live viewport in view: park the window near the bottom so
-    ;;    the composer is visible, but leave scrollback reachable above.
-    (when-let ((win (get-buffer-window (current-buffer) t)))
-      (set-window-point win (point))
-      (redisplay))))
+    ;; 5. Display: anchor every window showing this buffer to the top so the
+    ;;    whole grid is visible.  force flag nil (not t) so the anchor always
+    ;;    takes; force-window-update flags the window dirty from the timer.
+    (dolist (win (get-buffer-window-list (current-buffer) nil t))
+      (set-window-start win (point-min))
+      (force-window-update win))))
 
 (defun agentty-grid--tick (buf)
   "Poll BUF's session and paint if there's a new frame."
@@ -390,6 +391,16 @@ PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir."
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--live-start nil)
+      ;; agentty is event-driven (fps=0): it renders on state change, not on a
+      ;; clock, and its first frame is emitted before the layout settles.  Prime
+      ;; synchronous polls (sleep-for lets wall-clock pass so agentty animates
+      ;; the splash in) so the real content is on screen the moment the dock
+      ;; appears -- not a blank buffer waiting on the timer's first tick.
+      (let ((deadline (+ (float-time) 0.6)))
+        (while (< (float-time) deadline)
+          (sleep-for 0.02)
+          (when-let ((snap (agentty-grid--poll h)))
+            (agentty-grid--paint snap))))
       (agentty-grid--start-timer)
       buf)))
 
