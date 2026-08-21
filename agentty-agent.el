@@ -17,8 +17,14 @@
 (require 'agentty-workspace)
 (require 'agentty-layout)
 (require 'agentty-install)
-;; Native grid renderer (pure Elisp — decodes agentty's binary grid frames).
-(require 'agentty-grid)
+;; Native grid renderer.  Load the .el BY FILENAME: a bare
+;; (require 'agentty-grid) would find agentty-grid.so first on the load path
+;; and fail, because the module provides `agentty-grid-module', not
+;; `agentty-grid'.  The .el itself module-loads the .so.
+(load (expand-file-name "agentty-grid.el"
+                        (file-name-directory
+                         (or load-file-name buffer-file-name default-directory)))
+      nil t)
 
 ;; Forward declarations for the optionally-loaded grid backend.
 (declare-function agentty-grid-available-p "agentty-grid")
