@@ -364,21 +364,22 @@ from the heartbeat it defaults to the current end."
                  (get-buffer-window-list (current-buffer) nil t))))
     (dolist (w tails)
       (set-window-point w (point-max))
-      ;; HARD PIN (only while the wheel is quiet — never fight a gesture):
-      ;; place the last NON-BLANK line exactly at the window's bottom edge.
+      ;; HARD PIN, MEASURED FROM THE BOTTOM: `recenter -1' asks redisplay
+      ;; itself to place point's line on the window's last row — pixel
+      ;; accurate, honoring line-spacing, mixed fonts, everything.  The old
+      ;; arithmetic ("walk body-height lines up, set window-start") counts
+      ;; abstract lines from the TOP; with line-spacing (init sets 2) each
+      ;; rendered row is taller than the metric assumes, so the pin
+      ;; overshot and the composer sat clipped below the window.  Only
+      ;; while wheel-quiet — never during a gesture.
       (when (agentty-grid--wheel-quiet-p)
-        (let* ((eff-end (save-excursion
-                          (goto-char (point-max))
-                          (skip-chars-backward " \t\n")
-                          (line-end-position)))
-               (want (save-excursion
-                       (goto-char eff-end)
-                       (forward-line (- (1- (window-body-height w))))
-                       (line-beginning-position))))
-          (unless (eq (window-start w) want)
-            (set-window-start w want t))
-          (unless (zerop (window-vscroll w))
-            (set-window-vscroll w 0)))))))
+        (ignore-errors
+          (with-selected-window w
+            (save-excursion
+              (goto-char (point-max))
+              (recenter -1))))
+        (unless (zerop (window-vscroll w))
+          (set-window-vscroll w 0))))))
 
 (defun agentty-grid--apply-chunks (chunks)
   "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
@@ -399,15 +400,18 @@ handles tail follow."
       (save-excursion
         (dolist (ops chunks)
           (agentty-grid--replay ops))
-        ;; TRIM the trailing blank pad.  Safe: --goto-line recreates rows
-        ;; on demand when a later frame patches them.
+        ;; TRIM the trailing pad AND the final newline.  Keeping a trailing
+        ;; newline leaves point-max on a phantom EMPTY line below the status
+        ;; bar: the pin puts the status bar at the bottom edge, redisplay
+        ;; then scrolls one row down to show window-point on the phantom
+        ;; line, the next reconcile pins back up — the "last row keeps
+        ;; hiding and showing" oscillation.  With no trailing newline,
+        ;; point-max IS the content end and the two mechanisms agree.
         (goto-char (point-max))
         (skip-chars-backward " \t\n")
         (end-of-line)
         (when (< (point) (point-max))
-          ;; keep exactly one trailing newline after the last content row
-          (let ((keep (min (point-max) (1+ (point)))))
-            (delete-region keep (point-max))))))
+          (delete-region (point) (point-max)))))
     (agentty-grid--reconcile-views old-max)))
 
 (defun agentty-grid--flush (buf)
@@ -586,6 +590,11 @@ gestures never feel it."
               show-trailing-whitespace nil
               cursor-type nil            ; agentty draws its own caret cell
               global-hl-line-mode nil)
+  ;; Terminal metrics: the pin/clamp math and agentty's own row layout
+  ;; assume uniform line height — a global line-spacing (init sets 2) makes
+  ;; every rendered row taller than the char metric and breaks "N rows fit
+  ;; in a body-height-N window".  A terminal grid wants dense lines anyway.
+  (setq-local line-spacing nil)
   ;; ── REDISPLAY SPEED PACK ── the panel is a dense, wide, heavily-faced
   ;; grid; these are the documented big wins for exactly that shape:
   ;; • bidi: every redisplay scans each line for RTL chars and bracket
