@@ -276,6 +276,14 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
 (defun agentty-grid--render ()
   "Draw rows whose text or styles changed into the buffer."
   (when agentty-grid--text
+    ;; Sample which windows are at the bottom BEFORE we mutate the buffer
+    ;; (painting moves point-max, so it can't be judged afterwards).
+    (let ((at-tail
+           (cl-remove-if-not
+            (lambda (w)
+              (let ((e (window-end w t)))
+                (or (null e) (>= e (- (point-max) 2)))))
+            (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t)
           (rows agentty-grid--rows))
@@ -306,7 +314,16 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
               (goto-char bol)
               (insert (aref agentty-grid--text y))
               (agentty-grid--face-row bol y)))
-          (forward-line))))))
+          (forward-line)))
+      ;; Terminal-style tail follow: the buffer is the whole inline transcript
+      ;; (scrollback + the newest rows), so keep windows parked at the bottom
+      ;; showing the newest output.  A window the user scrolled UP is left
+      ;; alone — that's how every terminal behaves.
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (when (and (window-live-p win) (memq win at-tail))
+          (with-selected-window win
+            (goto-char (point-max))
+            (recenter -1))))))))
 
 (defun agentty-grid--face-row (bol y)
   "Apply face spans for grid row Y to the buffer line starting at BOL."
