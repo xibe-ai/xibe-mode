@@ -108,35 +108,61 @@ positive value batches bursts into one redisplay."
           (puthash key f agentty-grid--face-cache)
           f))))
 
-;;;; op replay (absolute row patches over a growing surface) -------------------
+;;;; op replay (home-relative row patches over live region + frozen history) --
 ;;
-;; Inline grid mode addresses rows ABSOLUTELY over the whole content surface:
-;; the surface is `rows' lines tall (grows via resize), row R of a frame is
-;; buffer line R, and a run overwrites columns [col, col+len) of that line.
-;; There is no cursor and no scroll model — the buffer just grows and Emacs
-;; shows the tail, exactly like ansi-term's scrollback but fed by clean diffs.
+;; The buffer is split in two by the `agentty-grid--home' marker:
+;;
+;;   [point-min .. home)   FROZEN HISTORY — committed scrollback.  Never
+;;                         patched, resized, cleared or re-stated again.  A
+;;                         scroll position anchored here is stable forever:
+;;                         that is what makes scrolling work.
+;;   [home .. point-max]   LIVE REGION — the surface agentty redraws.  Frame
+;;                         row R is the R'th line BELOW home; a run overwrites
+;;                         columns [col, col+len) of that line.
+;;
+;; maya's Commit(n) frame moves the boundary: the top n live lines freeze into
+;; history (a marker bump — no text moves, no repaint, O(1)).  Emacs owns
+;; scrolling over the whole buffer, exactly like ansi-term scrollback.
 ;;
 ;; Ops from the C decoder:
-;;   ["resize" ROWS]                ensure the surface has ROWS lines
-;;   ["clear"]                      blank every line
-;;   [ROW COL "text" [fg bg attrs]] overwrite line ROW cols [COL,COL+len)
+;;   ["commit" N]                   freeze top N live lines into history
+;;   ["resize" ROWS]                live region becomes exactly ROWS lines
+;;   ["clear"]                      wipe the LIVE region (history untouched)
+;;   [ROW COL "text" [fg bg attrs]] overwrite live line ROW cols [COL,COL+len)
 
-(defvar-local agentty-grid--surface 0 "Number of lines in the content surface.")
+(defvar-local agentty-grid--surface 0 "Number of lines in the live region.")
+(defvar-local agentty-grid--home nil
+  "Marker at the start of the live region (history/live boundary).")
+
+(defun agentty-grid--home-pos ()
+  "Position of the start of the live region, initializing the marker."
+  (unless (and agentty-grid--home (marker-buffer agentty-grid--home))
+    (setq agentty-grid--home (copy-marker (point-min))))
+  (marker-position agentty-grid--home))
+
+(defun agentty-grid--live-lines ()
+  "Number of physical lines in the live region."
+  (let ((home (agentty-grid--home-pos)))
+    (if (= home (point-max))
+        0
+      (let ((n (count-lines home (point-max))))
+        ;; count-lines undercounts by one when the last line has no newline
+        (save-excursion (goto-char (point-max)) (unless (bolp) (setq n (1+ n))))
+        n))))
 
 (defun agentty-grid--ensure-lines (n)
-  "Make the buffer hold at least N physical lines."
-  (let ((have (count-lines (point-min) (point-max))))
-    ;; count-lines undercounts by one when the last line has no newline
-    (save-excursion (goto-char (point-max)) (unless (bolp) (setq have (1+ have))))
+  "Make the live region hold at least N physical lines."
+  (let ((have (agentty-grid--live-lines)))
     (when (< have n)
       (goto-char (point-max))
-      (unless (or (= (point-min) (point-max)) (bolp)) (insert "\n") (setq have (1+ have)))
+      (unless (or (= (agentty-grid--home-pos) (point-max)) (bolp))
+        (insert "\n") (setq have (1+ have)))
       (when (< have n) (insert (make-string (- n have) ?\n))))))
 
 (defun agentty-grid--goto-line (row)
-  "Move point to the start of buffer line ROW (0-based), creating it if short."
+  "Move point to the start of live-region line ROW (0-based), creating it."
   (agentty-grid--ensure-lines (1+ row))
-  (goto-char (point-min))
+  (goto-char (agentty-grid--home-pos))
   (forward-line row))
 
 (defun agentty-grid--patch (row col text face)
@@ -152,20 +178,51 @@ positive value batches bursts into one redisplay."
     (let* ((beg (+ bol col))
            (n (length text))
            (cover (min n (- eol beg))))
+      ;; Insert-then-delete (not delete-then-insert): the line never passes
+      ;; through a shorter intermediate state, so a redisplay that sneaks in
+      ;; mid-batch can never paint a half-empty row — no flicker.  Markers at
+      ;; the boundary (home) are position-stable for this order too.
       (goto-char beg)
-      (when (> cover 0) (delete-region beg (+ beg cover)))
       (insert text)
+      (when (> cover 0) (delete-region (+ beg n) (+ beg n cover)))
       (when face (put-text-property beg (+ beg n) 'face face)))))
 
 (defun agentty-grid--resize (rows)
-  "Grow/shrink the content surface to ROWS lines."
+  "Set the LIVE region to exactly ROWS lines.  History is untouched.
+maya emits Resize before a FULL frame (shrink/width change: every live row is
+re-stated) and before growth diffs (new tail rows follow).  We only adjust the
+line COUNT of the live region — truncate extras on shrink, append blanks on
+grow.  Without the truncate, stale rows below the new content would survive
+and corrupt the display."
   (setq agentty-grid--surface rows)
-  (agentty-grid--ensure-lines rows))
+  (let* ((inhibit-read-only t)
+         (have (agentty-grid--live-lines)))
+    (cond
+     ((< have rows)
+      (agentty-grid--ensure-lines rows))
+     ((> have rows)
+      (goto-char (agentty-grid--home-pos)) (forward-line rows)
+      (delete-region (point) (point-max))))))
 
 (defun agentty-grid--clear ()
-  "Blank every line of the surface."
-  (let ((inhibit-read-only t)) (erase-buffer))
+  "Blank the LIVE region.  Frozen history above home is never touched —
+this is what keeps scroll positions in history stable across full repaints."
+  (let ((inhibit-read-only t))
+    (delete-region (agentty-grid--home-pos) (point-max)))
   (setq agentty-grid--surface 0))
+
+(defun agentty-grid--commit (n)
+  "Freeze the top N live lines into history: bump the home marker.
+O(1); no text moves, nothing repaints, and every scroll position above the
+boundary stays anchored to text that will never change again."
+  (when (> n 0)
+    (agentty-grid--ensure-lines n)
+    (let ((pos (save-excursion
+                 (goto-char (agentty-grid--home-pos))
+                 (forward-line n)
+                 (point))))
+      (set-marker agentty-grid--home pos)
+      (setq agentty-grid--surface (max 0 (- agentty-grid--surface n))))))
 
 (defun agentty-grid--replay (ops)
   "Apply the C decoder's OPS to the buffer."
@@ -178,7 +235,8 @@ positive value batches bursts into one redisplay."
                                 (and tri (agentty-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
        ((equal head "resize") (agentty-grid--resize (aref op 1)))
-       ((equal head "clear")  (agentty-grid--clear))))))
+       ((equal head "clear")  (agentty-grid--clear))
+       ((equal head "commit") (agentty-grid--commit (aref op 1)))))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -404,10 +462,12 @@ positive value batches bursts into one redisplay."
             (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color")
                     process-environment)))
       (let ((inhibit-read-only t)) (erase-buffer))
+      (when agentty-grid--home (set-marker agentty-grid--home nil))
       (setq agentty-grid--term (agentty-grid--new)
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--queued []
+            agentty-grid--home nil
             agentty-grid--surface 0)
       (let ((proc (make-process
                    :name "agentty" :buffer buf

@@ -111,7 +111,20 @@ static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
     int16_t  base = (int16_t)rd16(&r);
     (void)cols;
 
-    if (type == 5 || type == 3 || type == 6) return;   /* Bell/Cursor/Commit: n/a inline */
+    if (type == 5 || type == 3) return;             /* Bell/Cursor: n/a inline */
+
+    if (type == 6) {                                   /* Commit: freeze top N live
+                                                          rows into history.  The
+                                                          count rides the rows
+                                                          header field; any runs in
+                                                          the frame are redundant
+                                                          re-states (the text is
+                                                          already in the buffer) —
+                                                          marker-bump only. */
+        emacs_value v[2] = { e->make_string(e, "commit", 6), e->make_integer(e, rows) };
+        op_push(t, e->funcall(e, e->intern(e, "vector"), 2, v));
+        return;
+    }
 
     if (type == 2) {                                   /* Resize */
         emacs_value v[2] = { e->make_string(e, "resize", 6), e->make_integer(e, rows) };
