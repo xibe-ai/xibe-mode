@@ -28,9 +28,15 @@
   "Terminal renderer for the agentty dock."
   :group 'agentty)
 
-(defcustom agentty-grid-max-fps 60
-  "Cap repaints at this many frames per second."
-  :type 'integer :group 'agentty-grid)
+(defcustom agentty-grid-timer-delay 0.1
+  "Seconds to coalesce output before repainting (vterm uses 0.1).
+
+This is THE knob for flicker.  Terminal output does not need 60fps: you
+cannot read faster than ~10 updates a second, and every repaint is a chance
+for Emacs to redisplay a region.  vterm ships 0.1s (10fps) for exactly this
+reason.  Lower it for snappier feedback, raise it if the display still
+churns."
+  :type 'number :group 'agentty-grid)
 
 ;;;; module --------------------------------------------------------------------
 
@@ -169,13 +175,11 @@ starved the event loop so scrolling could not move."
            (views (mapcar (lambda (w) (list w (window-start w) (window-point w)
                                             (agentty-grid--at-tail-p w)))
                           (get-buffer-window-list (current-buffer) nil t))))
-      ;; NOTE: deliberately NOT binding `inhibit-redisplay' here.  It only
-      ;; DEFERS redisplay; when the binding is released Emacs does a catch-up
-      ;; pass, and having been blind during the edits it repaints broadly
-      ;; instead of incrementally -- which is itself a blink.  The edits below
-      ;; are surgical (a few chars per row, faces only where they differ), so
-      ;; letting redisplay see them as they happen is both correct and cheaper.
-      (progn
+      ;; Bind `inhibit-redisplay' around the buffer mutation, as vterm does in
+      ;; vterm--delayed-redraw: a frame must land in ONE redisplay, not be
+      ;; observed half-written.  Combined with the 0.1s coalescing above this
+      ;; is the shape vterm uses.
+      (let ((inhibit-redisplay t))
         ;; The ring dropped rows off the front: our buffer prefix no longer
         ;; corresponds to it, so start over.  Only happens past 10000 rows.
         (when (> evicted agentty-grid--sb-evicted)
@@ -309,7 +313,7 @@ We compare against the window-start a tail-following window would have."
               (when (agentty-grid--feed agentty-grid--term bytes)
                 (unless agentty-grid--pending
                   (setq agentty-grid--pending
-                        (run-with-timer (/ 1.0 (max 1 agentty-grid-max-fps)) nil
+                        (run-with-timer agentty-grid-timer-delay nil
                                         #'agentty-grid--flush buf)))))
           (error (message "agentty-grid filter: %S" err)))))))
 
