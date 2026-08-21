@@ -3,19 +3,14 @@
 A clean, **Zed-like IDE for Emacs**, built around
 [agentty](https://github.com/1ay1/agentty) as the agent.
 
-![agentty-mode demo](docs/demo.gif)
+<p align="center">
+  <img src="docs/demo.gif" alt="agentty-mode demo" width="100%">
+</p>
 
 > **New here?  Read the [GUIDE](GUIDE.md)** — every panel, every key,
 > the design decisions, configuration reference and troubleshooting.
 
-Three docks, minimal chrome:
-
-```
-┌───────────┬──────────────────────┬─────────────────┐
-│ Explorer  │        Editor        │      agentty     │
-│ file tree │      your buffers    │   agentty TUI    │
-└───────────┴──────────────────────┴─────────────────┘
-```
+Three docks, minimal chrome — Explorer · Editor · agentty:
 
 - **Explorer** — a purpose-built file tree on the left: incremental
   expand/collapse, async git colors, file ops (`a`dd, `r`ename, `d`elete,
