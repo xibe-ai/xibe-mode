@@ -674,10 +674,11 @@ static emacs_value F_new(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     return e->make_integer(e, h);
 }
 
-/* (agentty-grid--feed HANDLE BYTES) -> same vector as poll, or nil
- * Append raw agentty output BYTES, decode complete grid frames, and return the
- * incremental snapshot (dirty rows + scrollback) in one call.  Also detects a
- * DSR query in BYTES and returns the reply the caller must send back. */
+/* (agentty-grid--feed HANDLE BYTES) -> t
+ * Append raw agentty output BYTES and decode complete grid frames.  Does NOT
+ * build or clear the snapshot: dirty rows ACCUMULATE across many feeds so the
+ * host can coalesce a burst of streaming frames into one drain+paint (that's
+ * the streaming-lag win).  Call agentty-grid--drain to get the snapshot. */
 static emacs_value F_feed(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
                           void *data) {
     (void)nargs; (void)data;
@@ -696,6 +697,18 @@ static emacs_value F_feed(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     }
     free(bytes);
     drain_frames(s);
+    return Qt;
+}
+
+/* (agentty-grid--drain HANDLE) -> snapshot vector or nil
+ * Build the incremental snapshot from ALL dirty rows accumulated since the
+ * last drain, and clear the damage.  This is where the paint work happens;
+ * the host calls it at most once per coalesced repaint. */
+static emacs_value F_drain(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                           void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s) return Qnil;
     return poll_snapshot(e, s);
 }
 
@@ -722,7 +735,8 @@ int emacs_module_init(struct emacs_runtime *rt) {
     bind(e, "agentty-grid--kill",   1, 1, F_kill,   "Kill the child + free the session.");
     /* process-driven model: Emacs owns the process, feeds us bytes */
     bind(e, "agentty-grid--new",    2, 2, F_new,    "Create a decoder session (COLS ROWS), no pty.");
-    bind(e, "agentty-grid--feed",   2, 2, F_feed,   "Feed raw bytes; return the snapshot vector or nil.");
+    bind(e, "agentty-grid--feed",   2, 2, F_feed,   "Feed raw bytes; decode frames (accumulate dirty).");
+    bind(e, "agentty-grid--drain",  1, 1, F_drain,  "Return the accumulated snapshot vector or nil.");
     bind(e, "agentty-grid--free",   1, 1, F_kill,   "Free a decoder session (alias of kill).");
 
     emacs_value provide = e->intern(e, "provide");

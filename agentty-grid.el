@@ -65,6 +65,7 @@ module is found regardless of the running Emacs's `default-directory').")
 
 (declare-function agentty-grid--new "agentty-grid.so")
 (declare-function agentty-grid--feed "agentty-grid.so")
+(declare-function agentty-grid--drain "agentty-grid.so")
 (declare-function agentty-grid--free "agentty-grid.so")
 (declare-function agentty-grid--resize "agentty-grid.so")
 
@@ -214,12 +215,14 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
                  (when (zerop (forward-line rownum))
                    (let* ((bol (point)) (eol (line-end-position))
                           (old (buffer-substring-no-properties bol eol)))
+                     ;; Only touch the row when its TEXT changed.  If it's
+                     ;; identical, its faces are already correct from the last
+                     ;; paint, so skip the (expensive) face reapply entirely.
                      (unless (string= old text)
                        (delete-region bol eol)
                        (goto-char bol)
-                       (insert text))
-                     ;; refresh faces on the row (cheap; cached)
-                     (agentty-grid--apply-runs bol (line-end-position) runs)))))
+                       (insert text)
+                       (agentty-grid--apply-runs bol (point) runs))))))
       ;; 4. Cursor position within the live region.
       (goto-char base)
       (when (zerop (forward-line crow))
@@ -363,11 +366,20 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
 
 ;;;; entry point ---------------------------------------------------------------
 
+(defvar agentty-grid-max-fps 60
+  "Cap repaints at this many frames per second during streaming.
+agentty streams frames far faster than the eye needs; coalescing many
+decoded frames into one repaint is the main lag win.")
+
+(defvar-local agentty-grid--paint-pending nil
+  "Non-nil (a timer) when a coalesced repaint is already scheduled.")
+
 (defun agentty-grid--filter (proc bytes)
-  "Process filter: feed agentty's raw BYTES to the decoder and paint.
-Event-driven — Emacs calls this on every output chunk.  No forced redisplay:
-we only mutate the buffer, and Emacs's own redisplay coalesces the paints
-(forcing a redisplay per chunk is what caused the flicker)."
+  "Process filter: feed agentty's raw BYTES to the decoder; coalesce repaints.
+Emacs calls this on every output chunk.  Feeding just DECODES (cheap, dirty
+rows accumulate in the module); the actual buffer paint is COALESCED to at
+most `agentty-grid-max-fps' so a burst of streaming frames collapses into one
+repaint — that coalescing is the streaming-lag fix."
   (let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
@@ -375,9 +387,24 @@ we only mutate the buffer, and Emacs's own redisplay coalesces the paints
             (when agentty-grid--handle
               (when (string-match-p "\e\\[6n" bytes)
                 (process-send-string proc "\e[1;1R"))
-              (let ((snap (agentty-grid--feed agentty-grid--handle bytes)))
-                (when snap (agentty-grid--paint snap))))
+              (agentty-grid--feed agentty-grid--handle bytes)
+              (unless agentty-grid--paint-pending
+                (setq agentty-grid--paint-pending
+                      (run-with-timer
+                       (/ 1.0 (max 1 agentty-grid-max-fps)) nil
+                       #'agentty-grid--flush-paint buf))))
           (error (agentty-grid--log "filter ERROR: %S" err)))))))
+
+(defun agentty-grid--flush-paint (buf)
+  "Drain all accumulated dirty rows for BUF and paint them in one pass."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq agentty-grid--paint-pending nil)
+      (condition-case err
+          (when agentty-grid--handle
+            (let ((snap (agentty-grid--drain agentty-grid--handle)))
+              (when snap (agentty-grid--paint snap))))
+        (error (agentty-grid--log "paint ERROR: %S" err))))))
 
 (defun agentty-grid--sentinel (proc _event)
   "Note when agentty exits."
