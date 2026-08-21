@@ -311,19 +311,31 @@ at the end (bottom visible) but whose point stopped shy of point-max
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
          (old-max (point-max))
+         ;; TAIL TEST: window-point at (or past) the old end = this window is
+         ;; following output.  Point-based, not visibility-based: a user who
+         ;; scrolled up has point up in history (scroll commands keep point
+         ;; inside the view), so they never match; a user at the bottom
+         ;; always matches — even with residual pixel-scroll vscroll, which
+         ;; the old visibility test tripped over (one pixel-scroll parked
+         ;; nonzero vscroll and the composer never stuck again).
          (tails (cl-remove-if-not
-                 (lambda (w)
-                   (and (zerop (window-vscroll w)) ; never touch mid pixel-anim
-                        (pos-visible-in-window-p old-max w)))
+                 (lambda (w) (>= (window-point w) old-max))
                  (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
       ;; save-excursion: patches must never move buffer point — point is
-      ;; the selected window's scroll target.
+      ;; the selected window's scroll target.  (Its restore marker does NOT
+      ;; advance past text inserted at the old end — exactly why tail
+      ;; windows, including the selected one, are re-parked below.)
       (save-excursion
         (dolist (ops chunks)
           (agentty-grid--replay ops))))
     (dolist (w tails)
-      (set-window-point w (point-max)))))
+      (set-window-point w (point-max))
+      ;; Residual partial-line vscroll at the tail hides the last row — the
+      ;; composer's bottom border.  Clearing it only for tail windows never
+      ;; touches an in-flight gesture (a scrolling user isn't at the tail).
+      (unless (zerop (window-vscroll w))
+        (set-window-vscroll w 0)))))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
