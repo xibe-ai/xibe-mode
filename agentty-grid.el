@@ -361,19 +361,28 @@ at the end (bottom visible) but whose point stopped shy of point-max
          ;; TAIL TEST, two arms:
          ;;   KEEP-ATTACHED: window-point at/past the old end — robust while
          ;;   following (residual vscroll can't detach it).
-         ;;   RE-ATTACH: the old end is visible AND the window is at rest —
-         ;;   vscroll 0 (notch ended on a line boundary) OR the wheel has
-         ;;   been quiet for a beat (pixel-scroll momentum parks residual
-         ;;   vscroll mid-line; without the quiet clause, returning from
-         ;;   deep scrollback never re-attached).  The quiet requirement
-         ;;   still keeps this arm from grabbing an upward gesture just
-         ;;   leaving the bottom — its events arrive far faster than 0.3s.
+         ;;   RE-ATTACH: window-start is within ~a screenful of the end —
+         ;;   PURE POSITION MATH, deliberately not pos-visible-in-window-p:
+         ;;   that reads the LAST redisplay's layout, which is stale right
+         ;;   after this batch's edits, and it also fails in the trap state
+         ;;   where the end sits just BELOW the window bottom (clipped
+         ;;   composer) — end not visible → re-attach never fired → the
+         ;;   panel stuck clipped forever.  Distance-from-start math has
+         ;;   neither problem: parked at the bottom OR clipped-by-a-few-rows
+         ;;   both re-attach; a reader a screenful+ up in history stays
+         ;;   detached.  Gated on wheel-quiet so gestures are never grabbed.
          (tails (cl-remove-if-not
                  (lambda (w)
                    (or (>= (window-point w) old-max)
-                       (and (pos-visible-in-window-p old-max w)
-                            (or (zerop (window-vscroll w))
-                                (agentty-grid--wheel-quiet-p)))))
+                       (and (agentty-grid--wheel-quiet-p)
+                            ;; only meaningful when content overflows the
+                            ;; window — in a fully-visible buffer every
+                            ;; window is trivially "near the end" and a
+                            ;; history-parked point would be yanked.
+                            (> (count-lines (point-min) (point-max))
+                               (window-body-height w))
+                            (< (count-lines (window-start w) (point-max))
+                               (+ (window-body-height w) 8)))))
                  (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
       ;; save-excursion: patches must never move buffer point — point is
