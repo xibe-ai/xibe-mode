@@ -66,6 +66,25 @@ work for no visible benefit."
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
 (defvar-local agentty-grid--queued nil
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
+(defvar-local agentty-grid--scroll-latch 0
+  "`float-time' of the most recent user scroll command in this buffer.")
+
+(defconst agentty-grid--scroll-grace 0.8
+  "Seconds after a user scroll during which replay must not move the view.
+Wheel scrolling — especially `pixel-scroll-precision-mode' — animates a few
+pixels per notch over ~100ms; the 16ms tail-follow would re-snap the view to
+the bottom mid-gesture and the wheel would appear dead.  The latch lets the
+gesture win; follow resumes once the user has been still.")
+
+(defun agentty-grid--note-scroll ()
+  "Record user scroll commands (`pre-command-hook', buffer-local)."
+  (when (and (symbolp this-command) this-command
+             (string-match-p "scroll" (symbol-name this-command)))
+    (setq agentty-grid--scroll-latch (float-time))))
+
+(defun agentty-grid--latched-p ()
+  "Non-nil while a user scroll gesture should own the view."
+  (< (- (float-time) agentty-grid--scroll-latch) agentty-grid--scroll-grace))
 
 ;;;; faces ---------------------------------------------------------------------
 
@@ -300,18 +319,27 @@ yanks a scrolled-up user back to the bottom."
     (dolist (v views)
       (pcase-let ((`(,win ,tail ,start ,pt) v))
         (when (window-live-p win)
-          (if tail
-              (progn
-                (set-window-point win (point-max))
-                (let ((want (agentty-grid--tail-start win)))
-                  (unless (eq (window-start win) want)
-                    (set-window-start win want t))))
+          (cond
+           ;; A wheel/scroll gesture is in flight (latch) or the window is
+           ;; mid pixel-scroll (partial-line vscroll): do NOT move the view.
+           ;; Only park window-point back where it was so the selected
+           ;; window's redisplay doesn't chase buffer point into the live
+           ;; region — that alone was the original snap-to-bottom bug.
+           ((or (agentty-grid--latched-p)
+                (not (zerop (window-vscroll win))))
+            (set-window-point win (marker-position pt)))
+           (tail
+            (set-window-point win (point-max))
+            (let ((want (agentty-grid--tail-start win)))
+              (unless (eq (window-start win) want)
+                (set-window-start win want t))))
+           (t
             ;; Scrolled up into history: restore the exact view.  Markers
             ;; survive edits; history above home never changes, so the same
             ;; start pins the same text.  set-window-point keeps point (and
             ;; thus the selected window's scroll target) inside the view.
             (set-window-start win (marker-position start) t)
-            (set-window-point win (marker-position pt))))
+            (set-window-point win (marker-position pt)))))
         (set-marker (nth 2 v) nil)
         (set-marker (nth 3 v) nil)))))
 
@@ -463,6 +491,9 @@ yanks a scrolled-up user back to the bottom."
               fast-but-imprecise-scrolling t
               redisplay-skip-fontification-on-input t)
   (buffer-disable-undo)
+  ;; Wheel gestures must beat the tail-follow: record scroll commands so the
+  ;; replay's view-fixup yields during a gesture (see --latched-p).
+  (add-hook 'pre-command-hook #'agentty-grid--note-scroll nil t)
   (setq-local vertical-scroll-bar 'right)
   (agentty-grid--apply-scroll-bars)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
