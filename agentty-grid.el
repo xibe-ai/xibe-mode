@@ -278,12 +278,19 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
   (when agentty-grid--text
     ;; Sample which windows are at the bottom BEFORE we mutate the buffer
     ;; (painting moves point-max, so it can't be judged afterwards).
-    (let ((at-tail
-           (cl-remove-if-not
-            (lambda (w)
-              (let ((e (window-end w t)))
-                (or (null e) (>= e (- (point-max) 2)))))
-            (get-buffer-window-list (current-buffer) nil t))))
+    ;; Compare LINE NUMBERS, not window-end: window-end is stale until the
+    ;; next redisplay, so right after the user scrolls it still reports the
+    ;; old bottom and we would yank them back to the tail.
+    (let* ((total (line-number-at-pos (point-max)))
+           (at-tail
+            (cl-remove-if-not
+             (lambda (w)
+               (let* ((start (window-start w))
+                      (top (line-number-at-pos start))
+                      (h (window-body-height w)))
+                 ;; showing the last line == the tail is on screen
+                 (>= (+ top h -1) total)))
+             (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t)
           (rows agentty-grid--rows))
@@ -425,6 +432,19 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
     (dolist (sym '(return tab backtab backspace delete escape
                    up down left right home end prior next insert C-return))
       (define-key map (vector sym) #'agentty-grid--send-key))
+    ;; Mouse + wheel must NOT be swallowed by the [t] catch-all: leave them
+    ;; unbound here so they reach Emacs's own handlers and scroll the buffer
+    ;; (the inline transcript is real scrollback).  `undefined' would eat them;
+    ;; nil removes the binding so lookup falls through to the global map.
+    (dolist (ev '(wheel-up wheel-down wheel-left wheel-right
+                  mouse-1 mouse-2 mouse-3 mouse-4 mouse-5
+                  double-mouse-1 triple-mouse-1
+                  drag-mouse-1 down-mouse-1
+                  C-wheel-up C-wheel-down S-wheel-up S-wheel-down))
+      (define-key map (vector ev) nil))
+    ;; scroll-bar clicks / drags on the dock's bar
+    (dolist (ev '(mouse-1 mouse-2 mouse-3 down-mouse-1 drag-mouse-1 wheel-up wheel-down))
+      (define-key map (vector 'vertical-scroll-bar ev) nil))
     (define-key map (kbd "C-x o") #'other-window)
     (define-key map (kbd "C-x b") #'switch-to-buffer)
     (define-key map (kbd "C-x C-x") #'agentty-grid--send-cx)
