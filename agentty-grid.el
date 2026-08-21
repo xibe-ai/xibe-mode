@@ -653,15 +653,7 @@ position arithmetic only, no-op when every window is already correct.")
           (error nil))))))
 
 (defun agentty-grid--on-kill ()
-  (when (timerp agentty-grid--heartbeat)
-    (cancel-timer agentty-grid--heartbeat)
-    (setq agentty-grid--heartbeat nil))
-  (when (process-live-p agentty-grid--proc)
-    (ignore-errors (delete-process agentty-grid--proc)))
-  (when agentty-grid--term
-    (ignore-errors (agentty-grid--free agentty-grid--term))
-    (setq agentty-grid--term nil))
-  (setq agentty-grid--proc nil))
+  (agentty-grid--teardown))
 
 (defun agentty-grid--on-size (frame-or-win)
   (when-let ((win (get-buffer-window (current-buffer) t)))
@@ -681,11 +673,43 @@ position arithmetic only, no-op when every window is already correct.")
 
 ;;;; entry point ---------------------------------------------------------------
 
+(defun agentty-grid--teardown ()
+  "Stop the session owned by the current buffer (process, term, timer).
+Idempotent; used by kill-buffer and by spawn to guarantee a clean slate."
+  (when (timerp agentty-grid--heartbeat)
+    (cancel-timer agentty-grid--heartbeat)
+    (setq agentty-grid--heartbeat nil))
+  (when (timerp agentty-grid--pending)
+    (cancel-timer agentty-grid--pending)
+    (setq agentty-grid--pending nil))
+  (when (process-live-p agentty-grid--proc)
+    (ignore-errors (delete-process agentty-grid--proc)))
+  (when agentty-grid--term
+    (ignore-errors (agentty-grid--free agentty-grid--term))
+    (setq agentty-grid--term nil))
+  (setq agentty-grid--proc nil
+        agentty-grid--queued nil))
+
+(defun agentty-grid--enforce-singleton (keep)
+  "There can be only one agentty session.  Kill every grid session
+buffer other than KEEP — covers renamed buffers, strays from crashed
+sessions, and any path that made a second grid buffer."
+  (dolist (b (buffer-list))
+    (when (and (not (eq b keep))
+               (buffer-live-p b)
+               (eq (buffer-local-value 'major-mode b) 'agentty-grid-mode))
+      (with-current-buffer b (agentty-grid--teardown))
+      (kill-buffer b))))
+
 (defun agentty-grid-spawn (buf program args cwd win)
-  "Run agentty in BUF, decoding its inline ANSI in C."
+  "Run agentty in BUF, decoding its inline ANSI in C.
+SINGLETON: kills any other grid-session buffer and any previous
+session living in BUF before starting — there can be only one agentty."
   (unless (agentty-grid-available-p)
     (error "agentty-grid: module not built (run: gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so)"))
+  (agentty-grid--enforce-singleton buf)
   (with-current-buffer buf
+    (agentty-grid--teardown)   ; re-spawn in same buffer: drop old proc/term
     (agentty-grid-mode)
     (let* ((cols (max 20 (window-body-width win)))
            (rows (max 4 (window-body-height win)))
