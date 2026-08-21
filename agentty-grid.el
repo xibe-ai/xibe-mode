@@ -268,7 +268,13 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
             (agentty-grid--log "tick: snap=%s live-triples=%s"
                                (and snap t)
                                (and snap (length (aref snap 6))))
-            (when snap (agentty-grid--paint snap)))
+            (when snap
+              (agentty-grid--paint snap)
+              ;; This runs in a timer against a NON-Emacs fd: Emacs won't wake
+              ;; for the pty, so nothing forces a redisplay of the freshly
+              ;; painted rows.  Force one for every window showing the buffer.
+              (when (get-buffer-window buf t)
+                (redisplay))))
         (agentty-grid--stop-timer)
         (let ((inhibit-read-only t))
           (goto-char (point-max))
