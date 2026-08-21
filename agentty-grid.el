@@ -281,22 +281,39 @@ boundary stays anchored to text that will never change again."
 (defun agentty-grid--apply-chunks (chunks)
   "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
 All queued chunks replay under a single inhibit-redisplay window and a
-single tail-follow pass — one redisplay for the whole coalesced batch."
+single view-fixup pass — one redisplay for the whole coalesced batch.
+Windows at the tail keep following the tail; windows the user scrolled
+UP get their view pinned: replay moves buffer point into the live
+region (every patch is a goto-char), and for the selected window
+redisplay scrolls to keep point visible — without pinning, every frame
+yanks a scrolled-up user back to the bottom."
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
         (views (mapcar (lambda (w)
-                         (cons w (agentty-grid--at-tail-p w)))
+                         (list w (agentty-grid--at-tail-p w)
+                               (copy-marker (window-start w))
+                               (copy-marker (window-point w))))
                        (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
       (dolist (ops chunks)
         (agentty-grid--replay ops)))
     (dolist (v views)
-      (let ((win (car v)) (tail (cdr v)))
-        (when (and (window-live-p win) tail)
-          (set-window-point win (point-max))
-          (let ((want (agentty-grid--tail-start win)))
-            (unless (eq (window-start win) want)
-              (set-window-start win want t))))))))
+      (pcase-let ((`(,win ,tail ,start ,pt) v))
+        (when (window-live-p win)
+          (if tail
+              (progn
+                (set-window-point win (point-max))
+                (let ((want (agentty-grid--tail-start win)))
+                  (unless (eq (window-start win) want)
+                    (set-window-start win want t))))
+            ;; Scrolled up into history: restore the exact view.  Markers
+            ;; survive edits; history above home never changes, so the same
+            ;; start pins the same text.  set-window-point keeps point (and
+            ;; thus the selected window's scroll target) inside the view.
+            (set-window-start win (marker-position start) t)
+            (set-window-point win (marker-position pt))))
+        (set-marker (nth 2 v) nil)
+        (set-marker (nth 3 v) nil)))))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
@@ -404,6 +421,12 @@ single tail-follow pass — one redisplay for the whole coalesced batch."
     (dolist (ev '(mouse-1 mouse-2 mouse-3 down-mouse-1 drag-mouse-1
                   wheel-up wheel-down))
       (define-key map (vector 'vertical-scroll-bar ev) nil))
+    ;; Terminal convention: Shift-PgUp/PgDn scroll the HOST's scrollback
+    ;; (plain PgUp/PgDn go to the app, which may use them itself).
+    (define-key map [S-prior] #'scroll-down-command)
+    (define-key map [S-next]  #'scroll-up-command)
+    (define-key map [S-home]  #'beginning-of-buffer)
+    (define-key map [S-end]   #'end-of-buffer)
     (define-key map (kbd "C-x o") #'other-window)
     (define-key map (kbd "C-x b") #'switch-to-buffer)
     (define-key map (kbd "C-x C-x") #'agentty-grid--send-cx)
