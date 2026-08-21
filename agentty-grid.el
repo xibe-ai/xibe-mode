@@ -345,21 +345,29 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
               (goto-char bol)
               (insert (aref agentty-grid--text y))
               (agentty-grid--face-row bol y)))
-          (forward-line)))
-      ;; Terminal-style tail follow: the buffer is the whole inline transcript
-      ;; (scrollback + the newest rows), so keep windows parked at the bottom
-      ;; showing the newest output.  A window the user scrolled UP keeps its
-      ;; exact view — restore the start/point we snapshotted, because the paint
-      ;; moved point to point-max and Emacs would scroll the window to follow.
-      (dolist (v views)
-        (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)))
-          (when (window-live-p win)
-            (if (memq win at-tail)
-                (with-selected-window win
+          (forward-line))))
+    ;; ---- redisplay is ALLOWED again from here ----
+    ;; Terminal-style tail follow: the buffer is the whole inline transcript
+    ;; (scrollback + the newest rows), so keep windows parked at the bottom
+    ;; showing the newest output.  A window the user scrolled UP keeps its
+    ;; exact view — restore the start/point we snapshotted, because the paint
+    ;; moved point to point-max and Emacs would scroll the window to follow.
+    (dolist (v views)
+      (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)))
+        (when (window-live-p win)
+          (if (memq win at-tail)
+              ;; Follow: show the LAST screenful.  Compute window-start from the
+              ;; end rather than calling `recenter', which needs a redisplay to
+              ;; know the layout and silently did nothing while we were still
+              ;; inside the atomic (inhibit-redisplay) paint.
+              (let ((h (window-body-height win)))
+                (set-window-point win (point-max))
+                (save-excursion
                   (goto-char (point-max))
-                  (recenter -1))
-              (set-window-point win (min pt (point-max)))
-              (set-window-start win (min start (point-max)) t)))))))))
+                  (forward-line (- (1- h)))
+                  (set-window-start win (point) t)))
+            (set-window-point win (min pt (point-max)))
+            (set-window-start win (min start (point-max)) t))))))))
 
 (defun agentty-grid--face-row (bol y)
   "Apply face spans for grid row Y to the buffer line starting at BOL."
