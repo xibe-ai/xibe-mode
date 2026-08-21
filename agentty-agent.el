@@ -17,14 +17,8 @@
 (require 'agentty-workspace)
 (require 'agentty-layout)
 (require 'agentty-install)
-;; Native grid backend (optional).  Load the .el by name -- a bare
-;; `require' would match agentty-grid.so first (it provides a different
-;; feature) and error; the .el itself owns module-load.
-(load (expand-file-name "agentty-grid.el"
-                        (file-name-directory (or load-file-name
-                                                 buffer-file-name
-                                                 default-directory)))
-      t t)
+;; Native grid renderer (pure Elisp — decodes agentty's binary grid frames).
+(require 'agentty-grid)
 
 ;; Forward declarations for the optionally-loaded grid backend.
 (declare-function agentty-grid-available-p "agentty-grid")
@@ -64,23 +58,17 @@ the flag and let agentty scope the boundary to its cwd instead."
 
 (defcustom agentty-backend 'auto
   "Which renderer drives the agent dock.
-`auto' uses the native grid module when it is built and dynamic modules
-are available (fast, no external dependency), else falls back to `vterm'.
-`grid' forces the module (errors if unavailable); `vterm' forces vterm."
-  :type '(choice (const :tag "Auto (grid if built, else vterm)" auto)
-                 (const :tag "Native grid module" grid)
+`auto' (and `grid') use the native grid renderer: agentty emits binary grid
+frames and agentty-grid.el decodes them in pure Elisp — no vterm, no build
+step.  `vterm' forces the legacy terminal path."
+  :type '(choice (const :tag "Auto (native grid)" auto)
+                 (const :tag "Native grid" grid)
                  (const :tag "vterm" vterm))
   :group 'agentty)
 
 (defun agentty--use-grid-p ()
-  "Non-nil when the dock should use the native grid backend."
-  (pcase agentty-backend
-    ('vterm nil)
-    ('grid (or (and (fboundp 'agentty-grid-available-p)
-                    (agentty-grid-available-p))
-               (user-error "agentty-backend is `grid' but the module isn't available")))
-    (_ (and (fboundp 'agentty-grid-available-p)
-            (agentty-grid-available-p)))))
+  "Non-nil when the dock should use the native grid renderer."
+  (not (eq agentty-backend 'vterm)))
 
 (defvar agentty-buffer-name "*agentty*")
 
