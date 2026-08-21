@@ -20,15 +20,48 @@ Three docks, minimal chrome:
   agentty-mode intercepts to **open that file natively** (follow-along).
 
 Built almost entirely on **standard Emacs** (`project.el`, side windows, `tab-line`,
-`completing-read`, `filenotify`, `vc-git`). The only external dependency is
-[`vterm`](https://github.com/akermu/emacs-libvterm) — the one Emacs terminal that
-renders agentty's animated full-screen TUI faithfully — and it's needed for the
-agentty dock alone.
+`completing-read`, `filenotify`, `vc-git`). The agentty dock renders through one of
+two backends: a **native grid module** (default when built — no external
+dependency, agentty paints cells straight into an Emacs buffer) or
+[`vterm`](https://github.com/akermu/emacs-libvterm) as a fallback.
+
+## Rendering backends
+
+The agentty dock can be driven two ways, selected by `agentty-backend`:
+
+- **`grid`** (native, preferred) — a small dynamic module (`agentty-grid.so`,
+  `emacs-module.h`) owns the pty and a hot decode loop. Launched with
+  `AGENTTY_HOST=emacs`, agentty emits **binary grid frames**
+  (`maya::RenderBackend::Grid`) — an APC-wrapped stream of cell runs + a style
+  table — instead of ANSI. The module decodes each frame to a resolved cell
+  snapshot; the Elisp side (`agentty-grid.el`) splats it into the buffer and
+  applies faces. No terminal emulation, no ANSI encode/reparse round-trip, and
+  **no `vterm` dependency**.
+- **`vterm`** — the classic path: agentty's ANSI TUI in an `emacs-libvterm`
+  terminal. Used automatically when the module isn't built (non-Linux, no C
+  compiler, or dynamic modules disabled), and it's the one that also carries the
+  OSC 5379 follow-along today.
+
+`agentty-backend` is `auto` by default: grid when `agentty-grid.so` is present and
+dynamic modules work, else vterm. Force either with `(setq agentty-backend 'grid)`
+or `'vterm`.
+
+### Building the grid module
+
+```sh
+cd /path/to/agentty-mode
+gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so -lutil
+```
+
+Needs `emacs-module.h` (ships with Emacs) and Linux (`forkpty`, `-lutil`). Once
+`agentty-grid.so` sits next to the `.el` files, `auto` picks it up on next launch.
 
 ## Requirements
 
-- Emacs 29.1+
-- [`vterm`](https://github.com/akermu/emacs-libvterm) (only for the agentty dock)
+- Emacs 29.1+ (built `--with-modules` for the native grid backend — the default)
+- A C compiler + `emacs-module.h`, to build `agentty-grid.so` (native backend)
+- [`vterm`](https://github.com/akermu/emacs-libvterm) — only if you use the vterm
+  fallback (`agentty-backend` = `vterm`, or the module isn't built)
 
 You do **not** need `agentty` on your `PATH` — agentty-mode installs and manages
 its own pinned agentty binary (see below).
@@ -115,7 +148,9 @@ agentty-mode just wraps Emacs around it.
 | `agentty-install.el`    | Downloads + verifies + manages agentty binary   |
 | `agentty-layout.el`     | The 3-dock side-window engine + toggles         |
 | `agentty-explorer.el`   | File-tree sidebar                               |
-| `agentty-agent.el`      | agentty in vterm + OSC 5379 follow-along        |
+| `agentty-agent.el`      | agentty dock: grid/vterm backend + OSC follow-along |
+| `agentty-grid.el`       | Native grid renderer (drives `agentty-grid.so`) |
+| `agentty-grid.c`        | Dynamic module: pty + binary grid-frame decoder |
 | `agentty-nav.el`        | File finder + command palette                   |
 | `agentty-keys.el`       | The Zed-style keymap (single owner)             |
 | `agentty-theme.el`      | Modeline + tab polish                           |

@@ -1,0 +1,546 @@
+/* agentty-grid.c -- an Emacs dynamic module that runs agentty on a PTY and
+ * paints its output natively, decoding agentty's binary "grid protocol"
+ * (maya render/grid_emit) instead of parsing ANSI.  This REPLACES vterm for
+ * the agent panel: no terminal emulator, no ANSI round trip -- agentty emits
+ * cells, we paint cells.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (C) 2025 Ayush Bhat
+ *
+ * Emacs side (see agentty-grid.el):
+ *   (agentty-grid--spawn BUFFER PROGRAM ARGS CWD COLS ROWS) -> proc-handle int
+ *   (agentty-grid--poll HANDLE)          drain the pty, apply frames, repaint
+ *   (agentty-grid--send HANDLE STRING)    forward keystrokes to the pty
+ *   (agentty-grid--resize HANDLE C R)     TIOCSWINSZ + repaint
+ *   (agentty-grid--alive-p HANDLE)        child still running?
+ *   (agentty-grid--kill HANDLE)
+ *
+ * The module owns the cell grid + a style-id -> Emacs-face cache; each poll it
+ * decodes whatever frames arrived and rewrites the target buffer's text with
+ * per-run face text-properties in one pass.
+ */
+#define _DEFAULT_SOURCE
+#define _XOPEN_SOURCE 700
+#include <emacs-module.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+int plugin_is_GPL_compatible;
+
+/* ------------------------------------------------------------------ model -- */
+
+typedef struct {
+    uint32_t ch;        /* codepoint (0 == space) */
+    uint16_t style;     /* style id (index into the style cache) */
+} Cell;
+
+typedef struct {
+    uint8_t  kind;      /* 0 default 1 named16 2 indexed256 3 rgb */
+    uint8_t  a, b, c;   /* named/indexed: a=index; rgb: a,b,c */
+} GColor;
+
+typedef struct {
+    int      valid;
+    GColor   fg, bg;
+    uint16_t attrs;     /* bit0 bold 1 dim 2 italic 3 underline 4 strike 5 inverse 6 conceal */
+} StyleEntry;
+
+#define MAX_STYLES 65536
+
+typedef struct {
+    pid_t    pid;
+    int      fd;             /* master pty */
+    int      cols, rows;
+    Cell    *grid;           /* cols*rows, row-major */
+    int      cur_row, cur_col, cur_vis;
+
+    /* Per-row damage: dirty[y]!=0 means row y changed since last poll drain.
+     * The Elisp painter rewrites only these rows -> no full-buffer resplat.
+     * full_repaint forces every row (first frame / resize / clear). */
+    unsigned char *dirty;    /* rows bytes */
+    int      full_repaint;
+
+    StyleEntry styles[MAX_STYLES];
+
+    /* incoming byte accumulator (frames can split across reads) */
+    unsigned char *inbuf;
+    size_t   inlen, incap;
+
+    int      alive;
+} Session;
+
+/* A tiny handle registry so Elisp can pass an int and we resolve a Session*. */
+#define MAX_SESSIONS 16
+static Session *g_sessions[MAX_SESSIONS];
+
+static int session_alloc(Session *s) {
+    for (int i = 0; i < MAX_SESSIONS; ++i)
+        if (!g_sessions[i]) { g_sessions[i] = s; return i; }
+    return -1;
+}
+static Session *session_get(int h) {
+    if (h < 0 || h >= MAX_SESSIONS) return NULL;
+    return g_sessions[h];
+}
+
+static void grid_alloc(Session *s, int cols, int rows) {
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    Cell *g = calloc((size_t)cols * rows, sizeof(Cell));
+    for (int i = 0; i < cols * rows; ++i) g[i].ch = ' ';
+    free(s->grid);
+    s->grid = g;
+    free(s->dirty);
+    s->dirty = calloc((size_t)rows, 1);
+    s->cols = cols;
+    s->rows = rows;
+    s->full_repaint = 1;     /* new geometry -> host must repaint all rows */
+}
+
+/* Mark row y dirty (bounds-checked). */
+static void mark_dirty(Session *s, int y) {
+    if (s->dirty && y >= 0 && y < s->rows) s->dirty[y] = 1;
+}
+
+/* ------------------------------------------------------------- frame decode */
+
+/* Little-endian readers over a buffer with bounds. */
+typedef struct { const unsigned char *p; size_t n, i; int ok; } Rd;
+static uint8_t  rd8 (Rd *r){ if(r->i>=r->n){r->ok=0;return 0;} return r->p[r->i++]; }
+static uint16_t rd16(Rd *r){ uint16_t a=rd8(r); uint16_t b=rd8(r); return (uint16_t)(a|(b<<8)); }
+static GColor   rdcolor(Rd *r){ GColor c={0,0,0,0}; c.kind=rd8(r);
+    if(c.kind==1||c.kind==2) c.a=rd8(r);
+    else if(c.kind==3){ c.a=rd8(r); c.b=rd8(r); c.c=rd8(r);} return c; }
+
+/* Apply one decoded frame payload (between ESC _ G and ESC \) to the grid. */
+static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
+    Rd r = { payload, len, 0, 1 };
+    uint8_t ver   = rd8(&r); (void)ver;
+    uint8_t type  = rd8(&r);
+    uint8_t flags = rd8(&r);
+    rd8(&r);                                   /* reserved */
+    uint16_t cols = rd16(&r);
+    uint16_t rows = rd16(&r);
+    uint16_t base = rd16(&r);
+
+    /* Resize / Full / Diff all (re)establish dimensions. */
+    if (type == 2 /*RESIZE*/ || cols != s->cols || rows != s->rows) {
+        if (cols >= 1 && rows >= 1 && (cols != s->cols || rows != s->rows))
+            grid_alloc(s, cols, rows);
+        if (type == 2) { s->full_repaint = 1; return; }
+    }
+    if (type == 4 /*CLEAR*/) {
+        for (int i = 0; i < s->cols * s->rows; ++i){ s->grid[i].ch=' '; s->grid[i].style=0; }
+        s->full_repaint = 1; return;
+    }
+    if (type == 5 /*BELL*/) { return; }
+
+    /* Style table -> style cache (keyed by the emitter's style_id). */
+    if (flags & 1) {
+        uint16_t nst = rd16(&r);
+        for (int k = 0; k < nst && r.ok; ++k) {
+            uint16_t id = rd16(&r);
+            GColor fg = rdcolor(&r);
+            GColor bg = rdcolor(&r);
+            uint16_t attrs = rd16(&r);
+            if (id < MAX_STYLES) {
+                s->styles[id].valid = 1;
+                s->styles[id].fg = fg; s->styles[id].bg = bg;
+                s->styles[id].attrs = attrs;
+            }
+        }
+    }
+
+    /* Cell runs. */
+    uint16_t nruns = rd16(&r);
+    for (int k = 0; k < nruns && r.ok; ++k) {
+        uint16_t row = rd16(&r);
+        uint16_t col = rd16(&r);
+        uint16_t rlen = rd16(&r);
+        uint16_t style = rd16(&r);
+        int y = base + row;
+        int x = col;
+        for (int c = 0; c < rlen && r.ok; ++c) {
+            /* decode one UTF-8 codepoint */
+            uint32_t cp = 0;
+            unsigned char lead = rd8(&r);
+            int nb = (lead < 0x80) ? 1 : (lead < 0xE0) ? 2 : (lead < 0xF0) ? 3 : 4;
+            if (nb == 1) cp = lead;
+            else {
+                cp = lead & (0xFF >> (nb + 1));
+                for (int b = 1; b < nb; ++b) cp = (cp << 6) | (rd8(&r) & 0x3F);
+            }
+            if (y >= 0 && y < s->rows && x >= 0 && x < s->cols) {
+                Cell *cell = &s->grid[y * s->cols + x];
+                cell->ch = cp ? cp : ' ';
+                cell->style = style;
+                mark_dirty(s, y);
+            }
+            ++x;
+        }
+    }
+
+    if (flags & 2) {
+        s->cur_row = rd16(&r);
+        s->cur_col = rd16(&r);
+        s->cur_vis = rd8(&r);
+    }
+}
+
+/* Scan the accumulator for complete APC grid frames (ESC _ G ... ESC \) and
+ * apply each; keep any trailing partial frame for the next poll.  Non-frame
+ * bytes (rare -- raw-mode setup) are skipped. */
+static void drain_frames(Session *s) {
+    size_t i = 0;
+    size_t last_consumed = 0;
+    while (i + 3 <= s->inlen) {
+        /* find ESC _ G */
+        if (!(s->inbuf[i] == 0x1b && i + 2 < s->inlen &&
+              s->inbuf[i+1] == '_' && s->inbuf[i+2] == 'G')) {
+            ++i; continue;
+        }
+        /* find terminator ESC \ */
+        size_t j = i + 3;
+        int found = 0;
+        for (; j + 1 < s->inlen; ++j) {
+            if (s->inbuf[j] == 0x1b && s->inbuf[j+1] == '\\') { found = 1; break; }
+        }
+        if (!found) break;                     /* partial frame; wait for more */
+        apply_frame(s, s->inbuf + i + 3, j - (i + 3));
+        i = j + 2;
+        last_consumed = i;
+    }
+    /* shift out consumed bytes */
+    if (last_consumed > 0) {
+        memmove(s->inbuf, s->inbuf + last_consumed, s->inlen - last_consumed);
+        s->inlen -= last_consumed;
+    }
+    /* bound the buffer against a stuck partial */
+    if (s->inlen > 8u * 1024 * 1024) s->inlen = 0;
+}
+
+/* -------------------------------------------------------------------- pty -- */
+
+static int pty_read(Session *s) {
+    unsigned char buf[65536];
+    int any = 0;
+    for (;;) {
+        ssize_t n = read(s->fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (s->inlen + (size_t)n > s->incap) {
+                size_t cap = s->incap ? s->incap * 2 : 1 << 16;
+                while (cap < s->inlen + (size_t)n) cap *= 2;
+                s->inbuf = realloc(s->inbuf, cap);
+                s->incap = cap;
+            }
+            memcpy(s->inbuf + s->inlen, buf, (size_t)n);
+            s->inlen += (size_t)n;
+            any = 1;
+        } else if (n == 0) {
+            s->alive = 0; break;               /* EOF: child exited */
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            s->alive = 0; break;
+        }
+    }
+    /* reap if the child is gone */
+    if (s->alive) {
+        int status;
+        pid_t r = waitpid(s->pid, &status, WNOHANG);
+        if (r == s->pid) s->alive = 0;
+    }
+    return any;
+}
+
+/* ------------------------------------------------------- emacs value glue -- */
+
+static emacs_value Qnil, Qt;
+
+static intmax_t extract_int(emacs_env *e, emacs_value v) {
+    return e->extract_integer(e, v);
+}
+static char *extract_str(emacs_env *e, emacs_value v, size_t *len_out) {
+    ptrdiff_t len = 0;
+    e->copy_string_contents(e, v, NULL, &len);
+    char *buf = malloc((size_t)len);
+    e->copy_string_contents(e, v, buf, &len);
+    if (len_out) *len_out = (size_t)(len > 0 ? len - 1 : 0);   /* minus NUL */
+    return buf;
+}
+static emacs_value make_str(emacs_env *e, const char *s, size_t n) {
+    return e->make_string(e, s, (ptrdiff_t)n);
+}
+
+/* -------------------------------------------------------------- functions -- */
+
+/* (agentty-grid--spawn PROGRAM ARGS-STRING CWD COLS ROWS) -> handle int */
+static emacs_value F_spawn(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                           void *data) {
+    (void)nargs; (void)data;
+    size_t plen, alen, clen;
+    char *program = extract_str(e, args[0], &plen);
+    char *argstr  = extract_str(e, args[1], &alen);   /* space-joined extra args */
+    char *cwd     = extract_str(e, args[2], &clen);
+    int cols = (int)extract_int(e, args[3]);
+    int rows = (int)extract_int(e, args[4]);
+    if (cols < 1) cols = 80;
+    if (rows < 1) rows = 24;
+
+    Session *s = calloc(1, sizeof(Session));
+    grid_alloc(s, cols, rows);
+    s->cur_vis = 1;
+    s->alive = 1;
+
+    struct winsize ws = { (unsigned short)rows, (unsigned short)cols, 0, 0 };
+    int master;
+    pid_t pid = forkpty(&master, NULL, NULL, &ws);
+    if (pid < 0) { free(program); free(argstr); free(cwd); free(s->grid); free(s->dirty); free(s);
+                   return Qnil; }
+    if (pid == 0) {
+        /* child */
+        if (clen > 0) { if (chdir(cwd) != 0) { /* ignore */ } }
+        setenv("AGENTTY_HOST", "emacs", 1);
+        setenv("TERM", "xterm-256color", 1);
+        /* build argv: program + split argstr on spaces (simple; the Elisp side
+         * pre-quotes nothing complex -- flags like --sandbox off -w /). */
+        char *argv[64]; int ac = 0;
+        argv[ac++] = program;
+        char *tok = strtok(argstr, " ");
+        while (tok && ac < 63) { argv[ac++] = tok; tok = strtok(NULL, " "); }
+        argv[ac] = NULL;
+        execvp(program, argv);
+        _exit(127);
+    }
+    /* parent */
+    free(program); free(argstr); free(cwd);
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    s->pid = pid; s->fd = master;
+
+    int h = session_alloc(s);
+    if (h < 0) { close(master); free(s->grid); free(s->dirty); free(s); return Qnil; }
+    return e->make_integer(e, h);
+}
+
+/* (agentty-grid--send HANDLE STRING) */
+static emacs_value F_send(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                          void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s || !s->alive) return Qnil;
+    size_t n; char *str = extract_str(e, args[1], &n);
+    ssize_t off = 0;
+    while ((size_t)off < n) {
+        ssize_t w = write(s->fd, str + off, n - off);
+        if (w <= 0) { if (errno == EINTR) continue; break; }
+        off += w;
+    }
+    free(str);
+    return Qt;
+}
+
+/* (agentty-grid--resize HANDLE COLS ROWS) */
+static emacs_value F_resize(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                            void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s || !s->alive) return Qnil;
+    int cols = (int)extract_int(e, args[1]);
+    int rows = (int)extract_int(e, args[2]);
+    if (cols < 1 || rows < 1) return Qnil;
+    struct winsize ws = { (unsigned short)rows, (unsigned short)cols, 0, 0 };
+    ioctl(s->fd, TIOCSWINSZ, &ws);
+    kill(s->pid, SIGWINCH);
+    return Qt;
+}
+
+/* (agentty-grid--alive-p HANDLE) */
+static emacs_value F_alive(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                           void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    return (s && s->alive) ? Qt : Qnil;
+}
+
+/* (agentty-grid--kill HANDLE) */
+static emacs_value F_kill(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                          void *data) {
+    (void)nargs; (void)data;
+    int h = (int)extract_int(e, args[0]);
+    Session *s = session_get(h);
+    if (!s) return Qnil;
+    if (s->alive) { kill(s->pid, SIGKILL); waitpid(s->pid, NULL, 0); }
+    close(s->fd);
+    free(s->inbuf); free(s->grid); free(s->dirty); free(s);
+    g_sessions[h] = NULL;
+    return Qt;
+}
+
+/* Serialize the grid as ONE propertized string the Elisp side inserts.  We
+ * return a plist-ish flat vector: [ncols nrows cur-row cur-col cur-vis
+ *   text  runs... ] where each run is (start end fg bg attrs).  To keep the
+ * module simple we return the raw text plus a parallel per-cell style vector,
+ * and let the thin Elisp painter apply faces.  That keeps ALL Emacs face
+ * construction on the Lisp side (portable) while the hot decode stays in C. */
+/* (agentty-grid--poll HANDLE) ->
+ *     nil if nothing changed, else a vector:
+ *       [COLS ROWS CUR-ROW CUR-COL CUR-VIS TEXT STYLES]
+ *     TEXT  = the whole grid as rows joined by "\n" (cols chars each)
+ *     STYLES= a string of the SAME length as TEXT, each byte/þ = a style ref;
+ *             but style ids exceed 255, so STYLES is instead a vector of
+ *             (POS . STYLE-PLIST) run descriptors: (BEG END FG BG ATTRS). */
+static emacs_value color_to_lisp(emacs_env *e, GColor c) {
+    /* return (KIND . VAL): 0->nil ; 1/2 -> index int ; 3 -> "#rrggbb" */
+    switch (c.kind) {
+        case 1: case 2: return e->make_integer(e, c.kind == 1 ? c.a : (256 + c.a));
+        case 3: {
+            char hex[8];
+            snprintf(hex, sizeof(hex), "#%02x%02x%02x", c.a, c.b, c.c);
+            return make_str(e, hex, strlen(hex));
+        }
+        default: return Qnil;
+    }
+}
+
+static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                          void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s) return Qnil;
+    pty_read(s);
+    drain_frames(s);
+
+    /* Which rows to emit: full_repaint -> all; else the dirty set. */
+    int any = s->full_repaint;
+    if (!any && s->dirty)
+        for (int y = 0; y < s->rows; ++y) if (s->dirty[y]) { any = 1; break; }
+    if (!any) return Qnil;
+
+    const int full = s->full_repaint;
+
+    /* One row's worth of UTF-8 (cols codepoints, up to 4 bytes each). */
+    size_t rowcap = (size_t)s->cols * 4 + 4;
+    char *rowbuf = malloc(rowcap);
+
+    /* Collect [ROWNUM TEXT RUNS] triples for each emitted row. */
+    emacs_value *rowvals = malloc(sizeof(emacs_value) * (size_t)s->rows);
+    int nrows = 0;
+    emacs_value runs[4096];
+
+    for (int y = 0; y < s->rows; ++y) {
+        if (!full && !(s->dirty && s->dirty[y])) continue;
+        size_t tp = 0;
+        int char_pos = 0;              /* row-local char index */
+        int nruns = 0;
+        int x = 0;
+        while (x < s->cols) {
+            uint16_t st = s->grid[y * s->cols + x].style;
+            int beg = char_pos, rx = x;
+            while (rx < s->cols && s->grid[y * s->cols + rx].style == st) {
+                uint32_t cp = s->grid[y * s->cols + rx].ch;
+                if (cp < 0x80) rowbuf[tp++] = (char)cp;
+                else if (cp < 0x800) { rowbuf[tp++]=(char)(0xC0|(cp>>6)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+                else if (cp < 0x10000){ rowbuf[tp++]=(char)(0xE0|(cp>>12)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+                else { rowbuf[tp++]=(char)(0xF0|(cp>>18)); rowbuf[tp++]=(char)(0x80|((cp>>12)&0x3F)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+                ++char_pos; ++rx;
+            }
+            int end = char_pos;
+            StyleEntry *se = (st < MAX_STYLES) ? &s->styles[st] : NULL;
+            if (se && se->valid && nruns < 4094) {
+                emacs_value tuple[5] = {
+                    e->make_integer(e, beg),
+                    e->make_integer(e, end),
+                    color_to_lisp(e, se->fg),
+                    color_to_lisp(e, se->bg),
+                    e->make_integer(e, se->attrs),
+                };
+                runs[nruns++] = e->funcall(e, e->intern(e, "list"), 5, tuple);
+            }
+            x = rx;
+        }
+        emacs_value triple[3] = {
+            e->make_integer(e, y),
+            make_str(e, rowbuf, tp),
+            e->funcall(e, e->intern(e, "vector"), nruns, runs),
+        };
+        rowvals[nrows++] = e->funcall(e, e->intern(e, "vector"), 3, triple);
+    }
+
+    free(rowbuf);
+
+    /* Consume the damage. */
+    if (s->dirty) memset(s->dirty, 0, (size_t)s->rows);
+    s->full_repaint = 0;
+
+    /* Content height: agentty pads its canvas to a fixed (tall) surface, but
+     * the trailing rows are blank.  Report only up to the last non-blank row
+     * so the host buffer is exactly as tall as real content -- no black gap
+     * below the composer.  A cell is blank iff it's a space in the default
+     * style (0). */
+    int content_rows = 1;
+    for (int y = s->rows - 1; y >= 0; --y) {
+        int blank = 1;
+        for (int x = 0; x < s->cols; ++x) {
+            Cell *c = &s->grid[y * s->cols + x];
+            if (c->style != 0 || c->ch != ' ') { blank = 0; break; }
+        }
+        if (!blank) { content_rows = y + 1; break; }
+    }
+    /* never hide the cursor row */
+    if (s->cur_row + 1 > content_rows) content_rows = s->cur_row + 1;
+
+    emacs_value rows_vec = e->funcall(e, e->intern(e, "vector"), nrows, rowvals);
+    free(rowvals);
+
+    emacs_value out[7] = {
+        e->make_integer(e, s->cols),
+        e->make_integer(e, content_rows),
+        e->make_integer(e, s->cur_row),
+        e->make_integer(e, s->cur_col),
+        e->make_integer(e, s->cur_vis),
+        full ? Qt : Qnil,
+        rows_vec,
+    };
+    return e->funcall(e, e->intern(e, "vector"), 7, out);
+}
+
+/* --------------------------------------------------------------- registry -- */
+
+static void bind(emacs_env *e, const char *name, ptrdiff_t amin, ptrdiff_t amax,
+                 emacs_value (*fn)(emacs_env*, ptrdiff_t, emacs_value*, void*),
+                 const char *doc) {
+    emacs_value f = e->make_function(e, amin, amax, fn, doc, NULL);
+    emacs_value sym = e->intern(e, name);
+    emacs_value fset = e->intern(e, "fset");
+    emacs_value a[2] = { sym, f };
+    e->funcall(e, fset, 2, a);
+}
+
+int emacs_module_init(struct emacs_runtime *rt) {
+    emacs_env *e = rt->get_environment(rt);
+    Qnil = e->make_global_ref(e, e->intern(e, "nil"));
+    Qt   = e->make_global_ref(e, e->intern(e, "t"));
+
+    bind(e, "agentty-grid--spawn",  5, 5, F_spawn,  "Spawn agentty on a pty (grid mode).");
+    bind(e, "agentty-grid--poll",   1, 1, F_poll,   "Drain pty + return [cols rows crow ccol cvis text runs] or nil.");
+    bind(e, "agentty-grid--send",   2, 2, F_send,   "Write STRING to the pty.");
+    bind(e, "agentty-grid--resize", 3, 3, F_resize, "Resize the pty (cols rows).");
+    bind(e, "agentty-grid--alive-p",1, 1, F_alive,  "Non-nil if the child is alive.");
+    bind(e, "agentty-grid--kill",   1, 1, F_kill,   "Kill the child + free the session.");
+
+    emacs_value provide = e->intern(e, "provide");
+    emacs_value feat = e->intern(e, "agentty-grid-module");
+    e->funcall(e, provide, 1, &feat);
+    return 0;
+}

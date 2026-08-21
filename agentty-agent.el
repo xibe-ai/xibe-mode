@@ -17,6 +17,21 @@
 (require 'agentty-workspace)
 (require 'agentty-layout)
 (require 'agentty-install)
+;; Native grid backend (optional).  Load the .el by name -- a bare
+;; `require' would match agentty-grid.so first (it provides a different
+;; feature) and error; the .el itself owns module-load.
+(load (expand-file-name "agentty-grid.el"
+                        (file-name-directory (or load-file-name
+                                                 buffer-file-name
+                                                 default-directory)))
+      t t)
+
+;; Forward declarations for the optionally-loaded grid backend.
+(declare-function agentty-grid-available-p "agentty-grid")
+(declare-function agentty-grid-spawn "agentty-grid" (buf program args cwd win))
+(declare-function agentty-grid-send-string "agentty-grid" (buf string))
+(declare-function agentty-grid-live-p "agentty-grid" (buf))
+(defvar agentty-grid--follow)
 
 (defcustom agentty-program nil
   "agentty executable for the agent dock.
@@ -46,6 +61,26 @@ the flag and let agentty scope the boundary to its cwd instead."
 (defcustom agentty-follow-along t
   "When non-nil, open files the agent touches (its OSC 5379 hint)."
   :type 'boolean :group 'agentty)
+
+(defcustom agentty-backend 'auto
+  "Which renderer drives the agent dock.
+`auto' uses the native grid module when it is built and dynamic modules
+are available (fast, no external dependency), else falls back to `vterm'.
+`grid' forces the module (errors if unavailable); `vterm' forces vterm."
+  :type '(choice (const :tag "Auto (grid if built, else vterm)" auto)
+                 (const :tag "Native grid module" grid)
+                 (const :tag "vterm" vterm))
+  :group 'agentty)
+
+(defun agentty--use-grid-p ()
+  "Non-nil when the dock should use the native grid backend."
+  (pcase agentty-backend
+    ('vterm nil)
+    ('grid (or (and (fboundp 'agentty-grid-available-p)
+                    (agentty-grid-available-p))
+               (user-error "agentty-backend is `grid' but the module isn't available")))
+    (_ (and (fboundp 'agentty-grid-available-p)
+            (agentty-grid-available-p)))))
 
 (defvar agentty-buffer-name "*agentty*")
 
@@ -122,7 +157,23 @@ binary.  Signals if the user declines and nothing is on PATH."
 
 (defun agentty--live-p ()
   (let ((buf (get-buffer agentty-buffer-name)))
-    (and buf (get-buffer-process buf) t)))
+    (and buf
+         (if (agentty--use-grid-p)
+             (agentty-grid-live-p buf)
+           (and (get-buffer-process buf) t)))))
+
+(defun agentty--grid-spawn (buf win)
+  "Start agentty via the native grid module in BUF, sized to WIN."
+  (let* ((root (agentty-workspace-ensure))
+         (program (agentty--program))
+         (flags (append
+                 (when agentty-sandbox (list "--sandbox" agentty-sandbox))
+                 (when agentty-boundary (list "-w" agentty-boundary))
+                 agentty-args)))
+    (agentty-grid-spawn buf program flags root win)
+    (with-current-buffer buf
+      (setq agentty-grid--follow
+            (when agentty-follow-along #'agentty--handle-follow)))))
 
 (defun agentty--spawn (buf)
   "Start agentty's vterm process in BUF.  Must be called while BUF is shown
@@ -163,21 +214,24 @@ in its side window so vterm reads the real dimensions."
 (defun agentty-show ()
   "Show the Agent dock, spawning agentty at the correct size if needed."
   (interactive)
-  (let* ((fresh (not (and (get-buffer agentty-buffer-name)
-                          (get-buffer-process agentty-buffer-name))))
+  (let* ((use-grid (agentty--use-grid-p))
+         (fresh (not (agentty--live-p)))
          (buf (get-buffer-create agentty-buffer-name))
          (win (agentty-layout-show 'agent buf t)))
     (when fresh
-      ;; CRITICAL: dock the buffer FIRST, then start vterm, so vterm reads the
-      ;; real side-window geometry -- starting the PTY before the window
+      ;; CRITICAL: dock the buffer FIRST, then start the backend, so it reads
+      ;; the real side-window geometry -- starting the PTY before the window
       ;; exists gives agentty a wrong (too-small) size and the TUI overflows.
-      (unless (require 'vterm nil t)
-        (user-error "agentty agent needs the `vterm' package"))
-      (with-selected-window win
-        (agentty--spawn buf))
-      ;; Belt-and-braces: push the exact window size to the PTY now, and keep
-      ;; it synced when the dock is resized.
-      (agentty--sync-size win))
+      (if use-grid
+          (with-selected-window win
+            (agentty--grid-spawn buf win))
+        (unless (require 'vterm nil t)
+          (user-error "agentty agent needs the `vterm' package"))
+        (with-selected-window win
+          (agentty--spawn buf))
+        ;; Belt-and-braces: push the exact window size to the PTY now, and keep
+        ;; it synced when the dock is resized.
+        (agentty--sync-size win)))
     win))
 
 (defun agentty--sync-size (win)
@@ -203,9 +257,9 @@ in its side window so vterm reads the real dimensions."
   "Kill and respawn agentty (applies changed .agentty config + flags)."
   (interactive)
   (when-let ((buf (get-buffer agentty-buffer-name)))
-    (when (get-buffer-process buf)
+    (when (get-buffer-process buf)          ; vterm path
       (delete-process (get-buffer-process buf)))
-    (kill-buffer buf))
+    (kill-buffer buf))                       ; grid kill-buffer-hook frees the session
   (agentty-show))
 
 ;;;; send editor context -------------------------------------------------------
@@ -213,8 +267,10 @@ in its side window so vterm reads the real dimensions."
 (defun agentty--send (text)
   "Focus the agent and type TEXT into agentty's composer."
   (let ((win (agentty-show)))
-    (with-selected-window win
-      (vterm-send-string text))))
+    (if (agentty--use-grid-p)
+        (agentty-grid-send-string (window-buffer win) text)
+      (with-selected-window win
+        (vterm-send-string text)))))
 
 (defun agentty-send-region (beg end)
   "Send the active region to agentty as a fenced code block."
