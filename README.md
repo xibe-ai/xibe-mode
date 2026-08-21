@@ -3,6 +3,9 @@
 A clean, **Zed-like IDE for Emacs**, built around
 [agentty](https://github.com/1ay1/agentty) as the agent.
 
+> **New here?  Read the [GUIDE](GUIDE.md)** — every panel, every key,
+> the design decisions, configuration reference and troubleshooting.
+
 Three docks, minimal chrome:
 
 ```
@@ -108,16 +111,20 @@ Or open a specific project:
 
 ## Keys (Zed-like)
 
-| Key       | Action                          |
-|-----------|---------------------------------|
-| `C-p`     | Find file in the project        |
-| `C-S-p`   | Command palette                 |
-| `C-b`     | Toggle Explorer                 |
-| `C-\`     | Toggle the agentty panel        |
-| `C-S-e`   | Reveal current file in Explorer |
-| `C-c a s` | Send region to the agent        |
-| `C-c a d` | Send current definition         |
-| `C-c a f` | Reference the current file      |
+| Key       | Action                              |
+|-----------|-------------------------------------|
+| `C-p`     | Find file (recent first)            |
+| `C-S-p`   | Command palette                     |
+| `C-S-f`   | Search project (ripgrep)            |
+| `C-S-o`   | Go to symbol                        |
+| `C-S-b`   | Switch buffer (workspace-scoped)    |
+| `C-b`     | Toggle Explorer                     |
+| `C-\`     | Toggle the agentty panel            |
+| `C-S-e`   | Reveal current file in Explorer     |
+| `C-c a l` | Hybrid ↔ absolute line numbers      |
+| `C-c a s` | Send region to the agent            |
+| `C-c a d` | Send current definition             |
+| `C-c a f` | Reference the current file          |
 | `C-c a r` | Restart the agent               |
 
 In the Explorer: `RET`/`mouse-1` open/toggle, `n`/`p` move, `g` refresh, `q` hide.

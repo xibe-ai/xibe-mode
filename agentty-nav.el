@@ -119,6 +119,7 @@ Uses imenu — works in every prog mode with zero configuration."
     ("Agent: send region"           . agentty-send-region)
     ("Agent: send definition"       . agentty-send-defun)
     ("Agent: reference this file"   . agentty-send-buffer)
+    ("Toggle relative line numbers" . agentty-lines-toggle-relative)
     ("Open workspace"               . agentty-workspace-open)
     ("Refresh Explorer"             . agentty-explorer-refresh))
   "Named entries for the agentty command palette.")
