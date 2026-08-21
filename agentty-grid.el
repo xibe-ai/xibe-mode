@@ -451,12 +451,19 @@ freeze the render."
                     :buffer buf
                     :command (cons program args)
                     :connection-type 'pty
-                    :coding 'raw-text        ; raw bytes both ways
+                    ;; BINARY coding, NOT raw-text: agentty's grid frames are
+                    ;; arbitrary bytes (u16 lengths, style table, cells with
+                    ;; high bytes).  raw-text runs string-to-multibyte on output
+                    ;; and mis-decodes those bytes; binary/no-conversion keeps
+                    ;; the unibyte stream intact so the decoder sees real bytes.
+                    :coding 'binary
                     :noquery t
                     :filter #'agentty-grid--filter
                     :sentinel #'agentty-grid--sentinel)))
         (setq agentty-grid--proc proc)
         (set-process-query-on-exit-flag proc nil)
+        ;; belt-and-braces: force both directions to binary
+        (set-process-coding-system proc 'binary 'binary)
         ;; size the pty to the window (SIGWINCH triggers agentty's first render)
         (ignore-errors (set-process-window-size proc rows cols)))
       (agentty-grid--log "spawn: prog=%s %dx%d handle=%s proc=%s"
