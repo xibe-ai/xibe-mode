@@ -57,6 +57,9 @@
 (declare-function agentty-grid--feed "agentty-grid.so")
 (declare-function agentty-grid--resize "agentty-grid.so")
 (declare-function agentty-grid--total-rows "agentty-grid.so")
+(declare-function agentty-grid--scroll-len "agentty-grid.so")
+(declare-function agentty-grid--screen-rows "agentty-grid.so")
+(declare-function agentty-grid--evicted "agentty-grid.so")
 (declare-function agentty-grid--render "agentty-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
@@ -66,7 +69,8 @@
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
 (defvar-local agentty-grid--pending nil "Coalesced-repaint timer.")
-(defvar-local agentty-grid--last-total 0 "Row count at the last repaint.")
+(defvar-local agentty-grid--sb-evicted 0
+  "Value of the C ring's evicted counter at the last repaint.")
 
 ;;;; faces ---------------------------------------------------------------------
 
@@ -117,51 +121,92 @@
 ;; it from row 0 whenever the total changes or the screen is dirty; C hands us
 ;; the text in one piece, so this is a single insert regardless of size.
 
+(defvar-local agentty-grid--sb-drawn 0
+  "Scrollback rows already written to the buffer.")
+(defvar-local agentty-grid--screen-beg nil
+  "Marker at the first character of the SCREEN region (after scrollback).")
+
+(defun agentty-grid--apply-spans (base spans)
+  "Apply flat SPANS [beg end fg bg attrs ...] at BASE."
+  (let ((i 0) (n (length spans)))
+    (while (< i n)
+      (add-face-text-property
+       (+ base (aref spans i)) (+ base (aref spans (1+ i)))
+       (agentty-grid--face (aref spans (+ i 2))
+                           (aref spans (+ i 3))
+                           (aref spans (+ i 4)))
+       nil)
+      (setq i (+ i 5)))))
+
 (defun agentty-grid--repaint ()
-  "Rebuild the buffer from the C terminal."
+  "Update the buffer from the C terminal, touching only what changed.
+
+Scrollback is IMMUTABLE: once a row scrolls off the screen it never changes,
+so it is written to the buffer once and left alone.  Only the SCREEN region
+(the last `screen-rows' lines) is rewritten each frame.  Rebuilding the whole
+buffer every frame — which is what this used to do — meant erasing and
+re-inserting the entire conversation ~60x a second: that is what flickered and
+starved the event loop so scrolling could not move."
   (when agentty-grid--term
-    (let* ((total (agentty-grid--total-rows agentty-grid--term))
-           (snap  (agentty-grid--render agentty-grid--term 0 total)))
-      (when snap
-        (let* ((text  (aref snap 0))
-               (spans (aref snap 1))
-               (inhibit-read-only t)
-               (inhibit-modification-hooks t)
-               ;; keep every window's view; a full replace would otherwise
-               ;; scroll them all to the top (or to point-max)
-               (views (mapcar (lambda (w) (list w (window-start w) (window-point w)))
-                              (get-buffer-window-list (current-buffer) nil t)))
-               (grew  (> total agentty-grid--last-total)))
-          (setq agentty-grid--last-total total)
-          (let ((inhibit-redisplay t))
-            (erase-buffer)
-            (insert text)
-            ;; spans is flat: [beg end fg bg attrs ...]
-            (let ((i 0) (n (length spans)) (base (point-min)))
-              (while (< i n)
-                (add-face-text-property
-                 (+ base (aref spans i)) (+ base (aref spans (1+ i)))
-                 (agentty-grid--face (aref spans (+ i 2))
-                                     (aref spans (+ i 3))
-                                     (aref spans (+ i 4)))
-                 nil)
-                (setq i (+ i 5)))))
-          ;; Restore views.  A window that was at the bottom follows the new
-          ;; tail; one scrolled up keeps its position (that is what a terminal
-          ;; does, and it is why scrolling does not fight the stream).
-          (dolist (v views)
-            (let* ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v))
-                   (h (window-body-height win)))
-              (when (window-live-p win)
-                (if (and grew (>= (+ (line-number-at-pos (min start (point-max))) h -1)
-                                  agentty-grid--last-total))
-                    (progn (set-window-point win (point-max))
-                           (save-excursion
-                             (goto-char (point-max))
-                             (forward-line (- (1- h)))
-                             (set-window-start win (point) t)))
-                  (set-window-start win (min start (point-max)) t)
-                  (set-window-point win (min pt (point-max))))))))))))
+    (let* ((term  agentty-grid--term)
+           (sb    (agentty-grid--scroll-len term))
+           (srows (agentty-grid--screen-rows term))
+           (evicted (agentty-grid--evicted term))
+           (inhibit-read-only t)
+           (inhibit-modification-hooks t)
+           (views (mapcar (lambda (w) (list w (window-start w) (window-point w)
+                                            (agentty-grid--at-tail-p w)))
+                          (get-buffer-window-list (current-buffer) nil t))))
+      (let ((inhibit-redisplay t))
+        ;; The ring dropped rows off the front: our buffer prefix no longer
+        ;; corresponds to it, so start over.  Only happens past 10000 rows.
+        (when (> evicted agentty-grid--sb-evicted)
+          (setq agentty-grid--sb-evicted evicted
+                agentty-grid--sb-drawn 0
+                agentty-grid--screen-beg nil)
+          (erase-buffer))
+        ;; 1. Append any scrollback rows we have not written yet.
+        (when (> sb agentty-grid--sb-drawn)
+          (let* ((from agentty-grid--sb-drawn)
+                 (snap (agentty-grid--render term from (- sb from))))
+            (when snap
+              (goto-char (if agentty-grid--screen-beg
+                             (marker-position agentty-grid--screen-beg)
+                           (point-max)))
+              (let ((beg (point)))
+                (insert (aref snap 0) "\n")
+                (agentty-grid--apply-spans beg (aref snap 1)))))
+          (setq agentty-grid--sb-drawn sb))
+        ;; 2. Rewrite the screen region (always dirty, always small).
+        (let ((snap (agentty-grid--render term sb srows)))
+          (when snap
+            (unless agentty-grid--screen-beg
+              (setq agentty-grid--screen-beg (copy-marker (point-max) nil)))
+            (let ((beg (marker-position agentty-grid--screen-beg)))
+              (delete-region beg (point-max))
+              (goto-char beg)
+              (set-marker agentty-grid--screen-beg beg)
+              (insert (aref snap 0))
+              (agentty-grid--apply-spans beg (aref snap 1))))))
+      ;; Restore views outside inhibit-redisplay (window positioning needs it).
+      (dolist (v views)
+        (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)) (tail (nth 3 v)))
+          (when (window-live-p win)
+            (if tail
+                (let ((h (window-body-height win)))
+                  (set-window-point win (point-max))
+                  (save-excursion
+                    (goto-char (point-max))
+                    (forward-line (- (1- h)))
+                    (set-window-start win (point) t)))
+              (unless (eq (window-start win) start)
+                (set-window-start win (min start (point-max)) t)
+                (set-window-point win (min pt (point-max)))))))))))
+
+(defun agentty-grid--at-tail-p (win)
+  "Non-nil if WIN is showing the bottom of the buffer."
+  (>= (+ (line-number-at-pos (window-start win)) (window-body-height win) -1)
+      (line-number-at-pos (point-max))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -329,7 +374,9 @@
       (setq agentty-grid--term (agentty-grid--new cols rows)
             agentty-grid--cols cols
             agentty-grid--rows rows
-            agentty-grid--last-total 0)
+            agentty-grid--sb-drawn 0
+            agentty-grid--sb-evicted 0
+            agentty-grid--screen-beg nil)
       (let ((proc (make-process
                    :name "agentty" :buffer buf
                    :command (cons program args)

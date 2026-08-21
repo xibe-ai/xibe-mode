@@ -68,6 +68,7 @@ typedef struct {
     Cell *ring;                /* SCROLLBACK_MAX * cols, circular */
     int   ring_start;          /* index of the oldest row */
     int   scroll_len;          /* rows currently held (<= SCROLLBACK_MAX) */
+    int   evicted;             /* rows dropped off the front (ring full) */
 
     Style styles[MAX_STYLES];
 
@@ -98,6 +99,7 @@ static void ring_push(Term *t, const Cell *row) {
     } else {                                       /* full: evict the oldest */
         slot = t->ring_start;
         t->ring_start = (t->ring_start + 1) % SCROLLBACK_MAX;
+        t->evicted++;
     }
     memcpy(t->ring + (size_t)slot * t->cols, row, (size_t)t->cols * sizeof(Cell));
 }
@@ -308,6 +310,31 @@ static emacs_value F_total_rows(emacs_env *e, ptrdiff_t n, emacs_value *a, void 
     return e->make_integer(e, t ? t->scroll_len + t->rows : 0);
 }
 
+/* (agentty-grid--scroll-len H) -> rows currently in the scrollback ring.
+ * The host uses this to APPEND newly scrolled-off rows instead of rebuilding
+ * the whole buffer: scrollback is immutable, only the screen is redrawn. */
+static emacs_value F_scroll_len(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
+    (void)n; (void)d;
+    Term *t = term_of(e, a[0]);
+    return e->make_integer(e, t ? t->scroll_len : 0);
+}
+
+/* (agentty-grid--screen-rows H) -> the screen height. */
+static emacs_value F_screen_rows(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
+    (void)n; (void)d;
+    Term *t = term_of(e, a[0]);
+    return e->make_integer(e, t ? t->rows : 0);
+}
+
+/* (agentty-grid--evicted H) -> rows dropped off the FRONT of the ring.
+ * Non-zero once history exceeds SCROLLBACK_MAX; the host then knows its
+ * buffer prefix is stale and must be rebuilt. */
+static emacs_value F_evicted(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
+    (void)n; (void)d;
+    Term *t = term_of(e, a[0]);
+    return e->make_integer(e, t ? t->evicted : 0);
+}
+
 /* Row `i` of the whole terminal: scrollback first, then the screen. */
 static const Cell *row_at(Term *t, int i) {
     if (i < 0) return NULL;
@@ -416,6 +443,9 @@ int emacs_module_init(struct emacs_runtime *rt) {
     bind(e, "agentty-grid--feed",       2, 2, F_feed,       "Feed bytes; non-nil if the display changed.");
     bind(e, "agentty-grid--resize",     3, 3, F_resize,     "Resize (COLS ROWS).");
     bind(e, "agentty-grid--total-rows", 1, 1, F_total_rows, "Scrollback + screen rows.");
+    bind(e, "agentty-grid--scroll-len",  1, 1, F_scroll_len,  "Rows in the scrollback ring.");
+    bind(e, "agentty-grid--screen-rows", 1, 1, F_screen_rows, "Screen height in rows.");
+    bind(e, "agentty-grid--evicted",     1, 1, F_evicted,     "Rows dropped off the ring front.");
     bind(e, "agentty-grid--render",     3, 3, F_render,     "Render [TOP,TOP+HEIGHT) -> [TEXT SPANS].");
 
     emacs_value feat = e->intern(e, "agentty-grid-module");
