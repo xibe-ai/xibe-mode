@@ -22,15 +22,18 @@
 (add-to-list 'load-path (expand-file-name "zenith" user-emacs-directory))
 (require 'zenith)
 
+;; Fleury theme (warm bronze/amber, by Ayush Bhat).
+(add-to-list 'custom-theme-load-path (expand-file-name "themes" user-emacs-directory))
+(load-theme 'fleury t)
+
 ;; Enable AFTER startup finishes, so Emacs's own startup window setup doesn't
 ;; clobber Zenith's docks.  `emacs-startup-hook' runs after the frame + initial
 ;; buffers are in place.
 (add-hook 'emacs-startup-hook
           (lambda ()
             (zenith-mode 1)
-            ;; land point in the editor area, not a dock
-            (when-let ((w (get-window-with-predicate
-                           (lambda (win) (not (window-parameter win 'window-side))))))
+            ;; Keep point in the Explorer (file tree) on startup.
+            (when-let ((w (zenith-layout-window 'explorer)))
               (select-window w))))
 
 ;;; init.el ends here
