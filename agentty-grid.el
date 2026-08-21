@@ -284,7 +284,16 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
     ;; Compare LINE NUMBERS, not window-end: window-end is stale until the
     ;; next redisplay, so right after the user scrolls it still reports the
     ;; old bottom and we would yank them back to the tail.
-    (let* ((total (line-number-at-pos (point-max)))
+    ;; Snapshot each window's view BEFORE painting.  delete-region on the line
+    ;; holding point destroys that position, so after a paint point lands at
+    ;; point-max -- and Emacs scrolls a window to follow its point on redisplay,
+    ;; which dragged a scrolled-up window back to the bottom and made scrolling
+    ;; feel broken.  We restore start+point for every window that is NOT
+    ;; following the tail.
+    (let* ((views (mapcar (lambda (w)
+                            (list w (window-start w) (window-point w)))
+                          (get-buffer-window-list (current-buffer) nil t)))
+           (total (line-number-at-pos (point-max)))
            (at-tail
             (cl-remove-if-not
              (lambda (w)
@@ -339,13 +348,18 @@ scanning byte-by-byte in Lisp — that scan dominated decode time."
           (forward-line)))
       ;; Terminal-style tail follow: the buffer is the whole inline transcript
       ;; (scrollback + the newest rows), so keep windows parked at the bottom
-      ;; showing the newest output.  A window the user scrolled UP is left
-      ;; alone — that's how every terminal behaves.
-      (dolist (win (get-buffer-window-list (current-buffer) nil t))
-        (when (and (window-live-p win) (memq win at-tail))
-          (with-selected-window win
-            (goto-char (point-max))
-            (recenter -1))))))))
+      ;; showing the newest output.  A window the user scrolled UP keeps its
+      ;; exact view — restore the start/point we snapshotted, because the paint
+      ;; moved point to point-max and Emacs would scroll the window to follow.
+      (dolist (v views)
+        (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)))
+          (when (window-live-p win)
+            (if (memq win at-tail)
+                (with-selected-window win
+                  (goto-char (point-max))
+                  (recenter -1))
+              (set-window-point win (min pt (point-max)))
+              (set-window-start win (min start (point-max)) t)))))))))
 
 (defun agentty-grid--face-row (bol y)
   "Apply face spans for grid row Y to the buffer line starting at BOL."
