@@ -66,6 +66,29 @@ work for no visible benefit."
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
 (defvar-local agentty-grid--queued nil
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
+(defvar agentty-grid--last-wheel 0
+  "`float-time' of the last wheel/scroll input anywhere (global hook).
+Used ONLY to gate tail RE-ATTACHMENT (never to touch a window): it
+distinguishes \"mid upward gesture leaving the bottom\" (events flowing,
+must not grab) from \"parked at the bottom with residual pixel-scroll
+vscroll\" (quiet, should re-stick).  pixel-scroll momentum glides end
+mid-line, leaving nonzero vscroll — a zero-vscroll re-attach test
+permanently detached anyone returning from deep scrollback.")
+
+(defun agentty-grid--note-wheel ()
+  "Stamp wheel/scroll input (global `pre-command-hook', cheap)."
+  (when (or (and (symbolp this-command) this-command
+                 (string-match-p "scroll" (symbol-name this-command)))
+            (and (consp last-input-event)
+                 (memq (event-basic-type last-input-event)
+                       '(wheel-up wheel-down wheel-left wheel-right
+                         mouse-4 mouse-5))))
+    (setq agentty-grid--last-wheel (float-time))))
+
+(defun agentty-grid--wheel-quiet-p ()
+  "Non-nil when no wheel/scroll input arrived for a short while."
+  (> (- (float-time) agentty-grid--last-wheel) 0.3))
+
 (defvar-local agentty-grid--stat-chunks 0 "PTY chunks received.")
 (defvar-local agentty-grid--stat-ops 0 "Ops decoded.")
 (defvar-local agentty-grid--stat-last 0 "float-time of last PTY chunk.")
@@ -314,20 +337,19 @@ at the end (bottom visible) but whose point stopped shy of point-max
          ;; TAIL TEST, two arms:
          ;;   KEEP-ATTACHED: window-point at/past the old end — robust while
          ;;   following (residual vscroll can't detach it).
-         ;;   RE-ATTACH: the old end is visible AND vscroll is 0 — the window
-         ;;   is parked at the very bottom, at rest.  This is what re-engages
-         ;;   follow after the user scrolls back down (wheel-down leaves
-         ;;   point on the last visible line, shy of point-max, so the point
-         ;;   arm alone never re-attaches — the live region then grows below
-         ;;   the view and "overflows").  Requiring zero vscroll keeps this
-         ;;   arm from grabbing a pixel-scroll gesture that is just starting
-         ;;   up from the bottom (animation holds vscroll nonzero, and a
-         ;;   completed upward notch hides the old end).
+         ;;   RE-ATTACH: the old end is visible AND the window is at rest —
+         ;;   vscroll 0 (notch ended on a line boundary) OR the wheel has
+         ;;   been quiet for a beat (pixel-scroll momentum parks residual
+         ;;   vscroll mid-line; without the quiet clause, returning from
+         ;;   deep scrollback never re-attached).  The quiet requirement
+         ;;   still keeps this arm from grabbing an upward gesture just
+         ;;   leaving the bottom — its events arrive far faster than 0.3s.
          (tails (cl-remove-if-not
                  (lambda (w)
                    (or (>= (window-point w) old-max)
-                       (and (zerop (window-vscroll w))
-                            (pos-visible-in-window-p old-max w))))
+                       (and (pos-visible-in-window-p old-max w)
+                            (or (zerop (window-vscroll w))
+                                (agentty-grid--wheel-quiet-p)))))
                  (get-buffer-window-list (current-buffer) nil t))))
     (let ((inhibit-redisplay t))
       ;; save-excursion: patches must never move buffer point — point is
@@ -514,6 +536,8 @@ at the end (bottom visible) but whose point stopped shy of point-max
   ;; by Emacs's own machinery; windows scrolled into history have point up
   ;; there and are never touched.  No latches, no timers, no view fixups.
   (setq-local window-point-insertion-type t)
+  ;; Global, cheap wheel stamp — gates tail re-attachment only.
+  (add-hook 'pre-command-hook #'agentty-grid--note-wheel)
   (setq-local vertical-scroll-bar 'right)
   (agentty-grid--apply-scroll-bars)
   (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
