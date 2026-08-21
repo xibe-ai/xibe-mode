@@ -391,12 +391,24 @@ at the end (bottom visible) but whose point stopped shy of point-max
 
 (defun agentty-grid--send-key ()
   (interactive)
-  (when (process-live-p agentty-grid--proc)
-    (let ((out ""))
-      (cl-loop for k across (this-command-keys-vector) do
-               (setq out (concat out (agentty-grid--key->bytes k))))
-      (when (> (length out) 0)
-        (process-send-string agentty-grid--proc out)))))
+  ;; Guard: any mouse-ish event that reaches us through a path the unbind
+  ;; list missed (new event variants, pixel-scroll's remaps, …) must NOT be
+  ;; "typed" into the app — hand it back to Emacs's global binding instead,
+  ;; so the wheel always scrolls no matter how the event was spelled.
+  (let ((ev last-command-event))
+    (if (and (consp ev)
+             (let ((base (event-basic-type ev)))
+               (or (memq base '(wheel-up wheel-down wheel-left wheel-right
+                                mouse-4 mouse-5))
+                   (mouse-event-p ev))))
+        (let ((cmd (lookup-key (current-global-map) (vector ev) t)))
+          (when (commandp cmd) (call-interactively cmd)))
+      (when (process-live-p agentty-grid--proc)
+        (let ((out ""))
+          (cl-loop for k across (this-command-keys-vector) do
+                   (setq out (concat out (agentty-grid--key->bytes k))))
+          (when (> (length out) 0)
+            (process-send-string agentty-grid--proc out)))))))
 
 (defun agentty-grid--send-cx ()
   "Send a literal C-x (C-x is the Emacs prefix here)."
@@ -412,11 +424,25 @@ at the end (bottom visible) but whose point stopped shy of point-max
     (dolist (sym '(return tab backtab backspace delete escape
                    up down left right home end prior next insert C-return))
       (define-key map (vector sym) #'agentty-grid--send-key))
-    ;; Mouse and wheel must reach Emacs so scrolling works.
+    ;; Mouse and wheel must reach Emacs so scrolling works.  CRUCIALLY this
+    ;; includes the DOUBLE-/TRIPLE- variants: rapid wheel notches get
+    ;; click-count modifiers (double-wheel-up, triple-wheel-up, …).  An
+    ;; unbound double/triple event auto-downgrades to its base event, but
+    ;; the [t] catch-all counts as a binding and BLOCKS that downgrade — so
+    ;; fast scrolling died after the first notch ("something eats the wheel
+    ;; events") while slow single notches worked.  Explicit nil bindings
+    ;; make them undefined here → the downgrade fires → wheel-up scrolls.
     (dolist (ev '(wheel-up wheel-down wheel-left wheel-right
+                  double-wheel-up double-wheel-down
+                  double-wheel-left double-wheel-right
+                  triple-wheel-up triple-wheel-down
+                  triple-wheel-left triple-wheel-right
                   mouse-1 mouse-2 mouse-3 mouse-4 mouse-5
+                  double-mouse-4 double-mouse-5
+                  triple-mouse-4 triple-mouse-5
                   double-mouse-1 triple-mouse-1 drag-mouse-1 down-mouse-1
-                  C-wheel-up C-wheel-down S-wheel-up S-wheel-down))
+                  C-wheel-up C-wheel-down S-wheel-up S-wheel-down
+                  M-wheel-up M-wheel-down))
       (define-key map (vector ev) nil))
     (dolist (ev '(mouse-1 mouse-2 mouse-3 down-mouse-1 drag-mouse-1
                   wheel-up wheel-down))
