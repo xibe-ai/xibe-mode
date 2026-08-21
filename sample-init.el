@@ -22,8 +22,9 @@
 (add-to-list 'load-path (expand-file-name "zenith" user-emacs-directory))
 (require 'zenith)
 
-;; Fleury theme (warm bronze/amber, by Ayush Bhat).
-(add-to-list 'custom-theme-load-path (expand-file-name "themes" user-emacs-directory))
+;; Fleury theme (warm bronze/amber, by Ayush Bhat) -- 1ay1/fleury-emacs-theme.
+(add-to-list 'custom-theme-load-path
+             (expand-file-name "themes/fleury" user-emacs-directory))
 (load-theme 'fleury t)
 
 ;; Enable AFTER startup finishes, so Emacs's own startup window setup doesn't
