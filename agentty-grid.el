@@ -59,7 +59,6 @@ positive value batches bursts into one redisplay."
 (defvar-local agentty-grid--proc nil "The agentty process.")
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
-(defvar-local agentty-grid--cursor nil "Marker: the terminal cursor in the buffer.")
 (defvar-local agentty-grid--follow nil
   "Optional function called with an OSC 5379 payload string.")
 (defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
@@ -109,119 +108,77 @@ positive value batches bursts into one redisplay."
           (puthash key f agentty-grid--face-cache)
           f))))
 
-;;;; op replay (ansi-term's home-marker model) --------------------------------
+;;;; op replay (absolute row patches over a growing surface) -------------------
 ;;
-;; agentty's inline output is NOT an append-only log: it redraws a FIXED-height
-;; screen in place using relative moves (\n, ESC[A up, ESC[K) plus trailing pad,
-;; assuming the bottom is anchored.  ansi-term makes that work with a
-;; `home-marker': the screen is the `rows' lines starting at home; everything
-;; above home is frozen SCROLLBACK.  Vertical motion is clamped to the screen,
-;; and reaching the bottom advances home (the top line becomes scrollback) — no
-;; existing scrollback is ever rewritten, so it doesn't flicker and the buffer
-;; grows naturally for Emacs to scroll.
+;; Inline grid mode addresses rows ABSOLUTELY over the whole content surface:
+;; the surface is `rows' lines tall (grows via resize), row R of a frame is
+;; buffer line R, and a run overwrites columns [col, col+len) of that line.
+;; There is no cursor and no scroll model — the buffer just grows and Emacs
+;; shows the tail, exactly like ansi-term's scrollback but fed by clean diffs.
 ;;
-;; State: `home' marker at screen row 0; `row' = cursor's screen row [0,rows).
+;; Ops from the C decoder:
+;;   ["resize" ROWS]                ensure the surface has ROWS lines
+;;   ["clear"]                      blank every line
+;;   [ROW COL "text" [fg bg attrs]] overwrite line ROW cols [COL,COL+len)
 
-(defvar-local agentty-grid--home nil  "Marker at screen row 0 (top of the live screen).")
-(defvar-local agentty-grid--row 0     "Cursor's row within the screen [0, rows).")
+(defvar-local agentty-grid--surface 0 "Number of lines in the content surface.")
 
-(defun agentty-grid--goto-row (r)
-  "Move point to the start of screen row R (clamped to [0, rows)).
-Creates blank screen lines at eob so the screen always has `rows' lines."
-  (setq r (max 0 (min r (1- agentty-grid--rows))))
-  (goto-char (marker-position agentty-grid--home))
-  (let ((short (forward-line r)))
-    (when (> short 0)                    ; hit eob before reaching row R
+(defun agentty-grid--ensure-lines (n)
+  "Make the buffer hold at least N physical lines."
+  (let ((have (count-lines (point-min) (point-max))))
+    ;; count-lines undercounts by one when the last line has no newline
+    (save-excursion (goto-char (point-max)) (unless (bolp) (setq have (1+ have))))
+    (when (< have n)
       (goto-char (point-max))
-      (unless (bolp) (insert "\n") (setq short (1- short)))
-      (when (> short 0) (insert (make-string short ?\n)))))
-  (setq agentty-grid--row r)
-  (point))
+      (unless (or (= (point-min) (point-max)) (bolp)) (insert "\n") (setq have (1+ have)))
+      (when (< have n) (insert (make-string (- n have) ?\n))))))
 
-(defun agentty-grid--column ()
-  "Current column of point (0-based)."
-  (- (point) (line-beginning-position)))
+(defun agentty-grid--goto-line (row)
+  "Move point to the start of buffer line ROW (0-based), creating it if short."
+  (agentty-grid--ensure-lines (1+ row))
+  (goto-char (point-min))
+  (forward-line row))
 
-(defun agentty-grid--ensure-column (col)
-  "Pad the current line with spaces to at least COL wide; leave point at COL."
-  (let* ((bol (line-beginning-position))
+(defun agentty-grid--patch (row col text face)
+  "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE."
+  (agentty-grid--goto-line row)
+  (let* ((bol (point))
          (eol (line-end-position))
          (have (- eol bol)))
+    ;; pad to COL if the line is short
     (when (< have col)
-      (goto-char eol)
-      (insert (make-string (- col have) ?\s)))
-    (goto-char (+ (line-beginning-position) col))))
+      (goto-char eol) (insert (make-string (- col have) ?\s))
+      (setq eol (line-end-position)))
+    (let* ((beg (+ bol col))
+           (n (length text))
+           (cover (min n (- eol beg))))
+      (goto-char beg)
+      (when (> cover 0) (delete-region beg (+ beg cover)))
+      (insert text)
+      (when face (put-text-property beg (+ beg n) 'face face)))))
 
-(defun agentty-grid--scroll (n)
-  "Scroll the screen up N rows: the top N lines become scrollback (untouched),
-N blank lines appear at the bottom, home advances — ansi-term's move."
-  (save-excursion
-    (goto-char (marker-position agentty-grid--home))
-    (forward-line n)
-    (set-marker agentty-grid--home (point))
-    (goto-char (point-max))
-    (dotimes (_ n) (insert "\n"))))
+(defun agentty-grid--resize (rows)
+  "Grow/shrink the content surface to ROWS lines."
+  (setq agentty-grid--surface rows)
+  (agentty-grid--ensure-lines rows))
 
-(defun agentty-grid--move-down (n)
-  "Move the cursor down N screen rows, scrolling when it passes the bottom."
-  (let* ((col (agentty-grid--column))
-         (target (+ agentty-grid--row n))
-         (overflow (- target (1- agentty-grid--rows))))
-    (when (> overflow 0)
-      (agentty-grid--scroll overflow)
-      (setq target (1- agentty-grid--rows)))
-    (agentty-grid--goto-row target)
-    (agentty-grid--ensure-column col)))
-
-(defun agentty-grid--move-up (n)
-  "Move the cursor up N screen rows, clamped at the top of the screen."
-  (let ((col (agentty-grid--column)))
-    (agentty-grid--goto-row (- agentty-grid--row n))
-    (agentty-grid--ensure-column col)))
-
-(defun agentty-grid--write (text face)
-  "Overwrite TEXT at point on the current line, applying FACE."
-  (let* ((n (length text))
-         (eol (line-end-position))
-         (beg (point))
-         (cover (min n (- eol beg))))
-    (when (> cover 0) (delete-region beg (+ beg cover)))
-    (insert text)
-    (when face (put-text-property beg (+ beg n) 'face face))))
-
-(defun agentty-grid--erase-line (mode)
-  "Erase in the current line: MODE 0 = to eol, 1 = to bol, 2 = whole line."
-  (let ((bol (line-beginning-position))
-        (eol (line-end-position))
-        (pt  (point)))
-    (pcase mode
-      (0 (delete-region pt eol))
-      (1 (delete-region bol pt))
-      (_ (delete-region bol eol)))))
+(defun agentty-grid--clear ()
+  "Blank every line of the surface."
+  (let ((inhibit-read-only t)) (erase-buffer))
+  (setq agentty-grid--surface 0))
 
 (defun agentty-grid--replay (ops)
-  "Replay the C decoder's OPS vector using the fixed-screen home model."
-  (agentty-grid--goto-row agentty-grid--row)
+  "Apply the C decoder's OPS to the buffer."
   (cl-loop for op across ops do
-    (let ((kind (aref op 0)))
-      (when (stringp kind)
-        (pcase kind
-          ("cr"    (goto-char (line-beginning-position)))
-          ("nl"    (agentty-grid--move-down 1)
-                   (goto-char (line-beginning-position)))
-          ("up"    (agentty-grid--move-up (aref op 1)))
-          ("down"  (agentty-grid--move-down (aref op 1)))
-          ("left"  (goto-char (max (line-beginning-position)
-                                   (- (point) (aref op 1)))))
-          ("right" (agentty-grid--ensure-column
-                    (+ (agentty-grid--column) (aref op 1))))
-          ("col"   (agentty-grid--ensure-column (aref op 1)))
-          ("el"    (agentty-grid--erase-line (aref op 1)))
-          (_ (agentty-grid--write
-              kind (let ((tri (aref op 1)))
-                     (and tri (agentty-grid--face
-                               (aref tri 0) (aref tri 1) (aref tri 2))))))))))
-  (set-marker agentty-grid--cursor (point)))
+    (let ((head (aref op 0)))
+      (cond
+       ((integerp head)                 ; [ROW COL TEXT FACE]
+        (agentty-grid--patch head (aref op 1) (aref op 2)
+                              (let ((tri (aref op 3)))
+                                (and tri (agentty-grid--face
+                                          (aref tri 0) (aref tri 1) (aref tri 2))))))
+       ((equal head "resize") (agentty-grid--resize (aref op 1)))
+       ((equal head "clear")  (agentty-grid--clear))))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -232,8 +189,6 @@ N blank lines appear at the bottom, home advances — ansi-term's move."
       (with-current-buffer buf
         (condition-case err
             (when agentty-grid--term
-              (when (string-match-p "\e\\[6n" bytes)
-                (process-send-string proc "\e[1;1R"))
               (agentty-grid--maybe-follow bytes)
               (let ((ops (agentty-grid--feed agentty-grid--term bytes)))
                 (when (> (length ops) 0)
@@ -445,18 +400,15 @@ N blank lines appear at the bottom, home advances — ansi-term's move."
            (default-directory (or (and cwd (file-name-as-directory cwd))
                                   default-directory))
            (process-environment
-            ;; Force the inline/ANSI path — same stream ansi-term renders.
-            (append (list "AGENTTY_HOST=emacs" "AGENTTY_EMACS_GRID=0"
-                          "TERM=xterm-256color")
+            ;; BINARY GRID path: structured cell diffs, not ANSI.
+            (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color")
                     process-environment)))
       (let ((inhibit-read-only t)) (erase-buffer))
       (setq agentty-grid--term (agentty-grid--new)
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--queued []
-            agentty-grid--row 0
-            agentty-grid--home (copy-marker (point-min) nil)
-            agentty-grid--cursor (copy-marker (point-min) nil))
+            agentty-grid--surface 0)
       (let ((proc (make-process
                    :name "agentty" :buffer buf
                    :command (cons program args)
