@@ -104,11 +104,34 @@ overridable via `agentty-sandbox` and `agentty-boundary`.
 
 ## Install
 
-Clone and add to your `load-path`:
+**1. Get the code** (any one of):
 
 ```elisp
-(add-to-list 'load-path "/path/to/agentty-mode")
+;; Emacs 30+ built-in package-vc
+(use-package agentty
+  :vc (:url "https://github.com/1ay1/agentty-mode" :rev :newest))
+```
+
+```sh
+# or clone manually
+git clone https://github.com/1ay1/agentty-mode ~/.emacs.d/agentty-mode
+```
+```elisp
+(add-to-list 'load-path "~/.emacs.d/agentty-mode")
 (require 'agentty)
+```
+
+**2. Build the native grid module** once (needs a C compiler + `emacs-module.h`,
+which ships with Emacs):
+
+```sh
+cd ~/.emacs.d/agentty-mode
+gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so
+```
+
+**3. Turn it on:**
+
+```elisp
 (agentty-mode 1)          ; global; opens the Explorer + agentty on the project
 ```
 
@@ -117,6 +140,9 @@ Or open a specific project:
 ```elisp
 (agentty "/path/to/project")
 ```
+
+You do **not** need `agentty` on your `PATH` — agentty-mode downloads and
+manages its own pinned binary on first use.
 
 ## Keys (Zed-like)
 
