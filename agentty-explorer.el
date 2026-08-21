@@ -1,4 +1,4 @@
-;;; zenith-explorer.el --- File-tree sidebar  -*- lexical-binding: t; -*-
+;;; agentty-explorer.el --- File-tree sidebar  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
@@ -9,35 +9,35 @@
 
 ;;; Code:
 
-(require 'zenith-workspace)
-(require 'zenith-layout)
+(require 'agentty-workspace)
+(require 'agentty-layout)
 (require 'subr-x)
 
-(defface zenith-explorer-dir
+(defface agentty-explorer-dir
   '((t :inherit font-lock-function-name-face :weight semibold))
-  "Directories in the Explorer." :group 'zenith)
-(defface zenith-explorer-file '((t :inherit default))
-  "Files in the Explorer." :group 'zenith)
-(defface zenith-explorer-dirty '((t :inherit warning))
-  "Git-modified entries in the Explorer." :group 'zenith)
-(defface zenith-explorer-root
+  "Directories in the Explorer." :group 'agentty)
+(defface agentty-explorer-file '((t :inherit default))
+  "Files in the Explorer." :group 'agentty)
+(defface agentty-explorer-dirty '((t :inherit warning))
+  "Git-modified entries in the Explorer." :group 'agentty)
+(defface agentty-explorer-root
   '((t :inherit mode-line-emphasis :weight bold))
-  "The workspace header line." :group 'zenith)
+  "The workspace header line." :group 'agentty)
 
-(defcustom zenith-explorer-ignore
+(defcustom agentty-explorer-ignore
   '(".git" ".hg" ".svn" "node_modules" ".DS_Store" "__pycache__"
     ".mypy_cache" ".pytest_cache" ".venv" "target" "dist" "build")
-  "Names hidden in the Explorer." :type '(repeat string) :group 'zenith)
+  "Names hidden in the Explorer." :type '(repeat string) :group 'agentty)
 
-(defvar zenith-explorer-buffer-name "*zenith-explorer*")
-(defvar-local zenith-explorer--expanded nil
+(defvar agentty-explorer-buffer-name "*agentty-explorer*")
+(defvar-local agentty-explorer--expanded nil
   "Hash of absolute dir paths currently expanded.")
-(defvar-local zenith-explorer--dirty nil
+(defvar-local agentty-explorer--dirty nil
   "Hash of git-dirty absolute paths.")
 
 ;;;; git status ---------------------------------------------------------------
 
-(defun zenith-explorer--collect-dirty (root)
+(defun agentty-explorer--collect-dirty (root)
   "Return a hash of git-dirty absolute paths under ROOT (empty if not a repo)."
   (let ((tbl (make-hash-table :test 'equal)))
     (when (file-directory-p (expand-file-name ".git" root))
@@ -63,75 +63,75 @@
 
 ;;;; rendering ----------------------------------------------------------------
 
-(defun zenith-explorer--list (dir)
+(defun agentty-explorer--list (dir)
   "Sorted (dirs first) child entries of DIR, ignoring noise."
   (let (dirs files)
     (dolist (name (ignore-errors (directory-files dir nil nil t)))
       (unless (or (member name '("." ".."))
-                  (member name zenith-explorer-ignore))
+                  (member name agentty-explorer-ignore))
         (let ((abs (expand-file-name name dir)))
           (if (file-directory-p abs) (push abs dirs) (push abs files)))))
     (append (sort dirs #'string<) (sort files #'string<))))
 
-(defun zenith-explorer--insert-entry (abs depth)
+(defun agentty-explorer--insert-entry (abs depth)
   "Insert one tree row for ABS at DEPTH."
   (let* ((dirp (file-directory-p abs))
          (name (file-name-nondirectory (directory-file-name abs)))
-         (open (and dirp (gethash abs zenith-explorer--expanded)))
-         (dirty (gethash (directory-file-name abs) zenith-explorer--dirty))
+         (open (and dirp (gethash abs agentty-explorer--expanded)))
+         (dirty (gethash (directory-file-name abs) agentty-explorer--dirty))
          (indent (make-string (* 2 depth) ?\s))
          (chevron (cond ((not dirp) "  ") (open "▾ ") (t "▸ ")))
-         (face (cond (dirty 'zenith-explorer-dirty)
-                     (dirp 'zenith-explorer-dir)
-                     (t 'zenith-explorer-file)))
+         (face (cond (dirty 'agentty-explorer-dirty)
+                     (dirp 'agentty-explorer-dir)
+                     (t 'agentty-explorer-file)))
          (label (concat indent chevron name (if dirp "/" ""))))
     (insert (propertize label
                         'face face
-                        'zenith-path abs
-                        'zenith-dir dirp
-                        'zenith-depth depth
+                        'agentty-path abs
+                        'agentty-dir dirp
+                        'agentty-depth depth
                         'mouse-face 'highlight
                         'help-echo abs)
             "\n")
     (when open
-      (dolist (child (zenith-explorer--list abs))
-        (zenith-explorer--insert-entry child (1+ depth))))))
+      (dolist (child (agentty-explorer--list abs))
+        (agentty-explorer--insert-entry child (1+ depth))))))
 
-(defun zenith-explorer-refresh ()
+(defun agentty-explorer-refresh ()
   "Repaint the Explorer for the active workspace, preserving point."
   (interactive)
-  (let ((buf (get-buffer zenith-explorer-buffer-name)))
+  (let ((buf (get-buffer agentty-explorer-buffer-name)))
     (when buf
       (with-current-buffer buf
-        (let* ((root (zenith-workspace-ensure))
+        (let* ((root (agentty-workspace-ensure))
                (line (line-number-at-pos))
                (inhibit-read-only t))
-          (setq zenith-explorer--dirty (zenith-explorer--collect-dirty root))
+          (setq agentty-explorer--dirty (agentty-explorer--collect-dirty root))
           (erase-buffer)
-          (insert (propertize (concat "  " (upcase (or (zenith-workspace-name) "")))
-                              'face 'zenith-explorer-root)
+          (insert (propertize (concat "  " (upcase (or (agentty-workspace-name) "")))
+                              'face 'agentty-explorer-root)
                   "\n")
-          (dolist (child (zenith-explorer--list root))
-            (zenith-explorer--insert-entry child 0))
+          (dolist (child (agentty-explorer--list root))
+            (agentty-explorer--insert-entry child 0))
           (goto-char (point-min))
           (forward-line (1- (min line (line-number-at-pos (point-max))))))))))
 
 ;;;; actions ------------------------------------------------------------------
 
-(defun zenith-explorer--path-at-point ()
-  (get-text-property (line-beginning-position) 'zenith-path))
+(defun agentty-explorer--path-at-point ()
+  (get-text-property (line-beginning-position) 'agentty-path))
 
-(defun zenith-explorer-open ()
+(defun agentty-explorer-open ()
   "Open the file at point in the editor area, or toggle the directory."
   (interactive)
-  (let ((abs (zenith-explorer--path-at-point)))
+  (let ((abs (agentty-explorer--path-at-point)))
     (when abs
-      (if (get-text-property (line-beginning-position) 'zenith-dir)
+      (if (get-text-property (line-beginning-position) 'agentty-dir)
           (progn
-            (if (gethash abs zenith-explorer--expanded)
-                (remhash abs zenith-explorer--expanded)
-              (puthash abs t zenith-explorer--expanded))
-            (zenith-explorer-refresh))
+            (if (gethash abs agentty-explorer--expanded)
+                (remhash abs agentty-explorer--expanded)
+              (puthash abs t agentty-explorer--expanded))
+            (agentty-explorer-refresh))
         ;; open the file in a non-side window (the editor area)
         (let ((win (or (get-window-with-predicate
                         (lambda (w) (not (window-parameter w 'window-side))))
@@ -139,69 +139,69 @@
           (select-window win)
           (find-file abs))))))
 
-(defun zenith-explorer-next () (interactive) (forward-line 1))
-(defun zenith-explorer-prev () (interactive) (forward-line -1))
+(defun agentty-explorer-next () (interactive) (forward-line 1))
+(defun agentty-explorer-prev () (interactive) (forward-line -1))
 
-(defvar zenith-explorer-mode-map
+(defvar agentty-explorer-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "RET") #'zenith-explorer-open)
+    (define-key m (kbd "RET") #'agentty-explorer-open)
     (define-key m [mouse-1]   (lambda (e) (interactive "e")
-                                (mouse-set-point e) (zenith-explorer-open)))
-    (define-key m (kbd "n")   #'zenith-explorer-next)
-    (define-key m (kbd "p")   #'zenith-explorer-prev)
-    (define-key m (kbd "g")   #'zenith-explorer-refresh)
+                                (mouse-set-point e) (agentty-explorer-open)))
+    (define-key m (kbd "n")   #'agentty-explorer-next)
+    (define-key m (kbd "p")   #'agentty-explorer-prev)
+    (define-key m (kbd "g")   #'agentty-explorer-refresh)
     (define-key m (kbd "q")   (lambda () (interactive)
-                                (zenith-layout-hide 'explorer)))
+                                (agentty-layout-hide 'explorer)))
     m)
-  "Keymap for `zenith-explorer-mode'.")
+  "Keymap for `agentty-explorer-mode'.")
 
-(define-derived-mode zenith-explorer-mode special-mode "Zenith-Explorer"
-  "Major mode for the Zenith file-tree Explorer."
+(define-derived-mode agentty-explorer-mode special-mode "agentty-Explorer"
+  "Major mode for the agentty file-tree Explorer."
   (setq-local buffer-read-only t
               cursor-in-non-selected-windows nil
               mode-line-format nil
-              zenith-explorer--expanded (make-hash-table :test 'equal))
+              agentty-explorer--expanded (make-hash-table :test 'equal))
   (hl-line-mode 1))
 
-(defun zenith-explorer-buffer ()
+(defun agentty-explorer-buffer ()
   "Return the Explorer buffer, creating + rendering it if needed."
-  (let ((buf (get-buffer-create zenith-explorer-buffer-name)))
+  (let ((buf (get-buffer-create agentty-explorer-buffer-name)))
     (with-current-buffer buf
-      (unless (derived-mode-p 'zenith-explorer-mode)
-        (zenith-explorer-mode))
-      (zenith-explorer-refresh))
+      (unless (derived-mode-p 'agentty-explorer-mode)
+        (agentty-explorer-mode))
+      (agentty-explorer-refresh))
     buf))
 
-(defun zenith-explorer-show ()
+(defun agentty-explorer-show ()
   "Show the Explorer dock."
   (interactive)
-  (zenith-layout-show 'explorer (zenith-explorer-buffer) t))
+  (agentty-layout-show 'explorer (agentty-explorer-buffer) t))
 
-(defun zenith-explorer-toggle ()
+(defun agentty-explorer-toggle ()
   "Toggle the Explorer dock."
   (interactive)
-  (zenith-layout-toggle 'explorer #'zenith-explorer-show))
+  (agentty-layout-toggle 'explorer #'agentty-explorer-show))
 
-(defun zenith-explorer-reveal (&optional file)
+(defun agentty-explorer-reveal (&optional file)
   "Reveal FILE (default: current buffer's file) in the Explorer."
   (interactive)
   (let ((file (or file (buffer-file-name))))
     (when file
       (setq file (expand-file-name file))
-      (let ((buf (zenith-explorer-buffer))
-            (root (zenith-workspace-ensure)))
+      (let ((buf (agentty-explorer-buffer))
+            (root (agentty-workspace-ensure)))
         ;; expand every ancestor directory between root and the file
         (with-current-buffer buf
           (let ((d (file-name-directory file)))
             (while (and d (string-prefix-p root d))
-              (puthash (directory-file-name d) t zenith-explorer--expanded)
+              (puthash (directory-file-name d) t agentty-explorer--expanded)
               (setq d (file-name-directory (directory-file-name d)))))
-          (zenith-explorer-refresh))
-        (zenith-explorer-show)
+          (agentty-explorer-refresh))
+        (agentty-explorer-show)
         (with-current-buffer buf
           (goto-char (point-min))
           (when (search-forward (file-name-nondirectory file) nil t)
             (beginning-of-line)))))))
 
-(provide 'zenith-explorer)
-;;; zenith-explorer.el ends here
+(provide 'agentty-explorer)
+;;; agentty-explorer.el ends here

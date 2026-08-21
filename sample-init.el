@@ -1,6 +1,6 @@
-;;; init.el --- minimal Zenith bootstrap  -*- lexical-binding: t; -*-
+;;; init.el --- minimal agentty-mode bootstrap  -*- lexical-binding: t; -*-
 
-;; No splash / scratch message fighting Zenith's layout on startup.
+;; No splash / scratch message fighting the layout on startup.
 (setq inhibit-startup-screen t
       initial-scratch-message nil
       inhibit-startup-echo-area-message (user-login-name))
@@ -13,14 +13,14 @@
       window-resize-pixelwise t)
 (setq-default line-spacing nil)
 
-;; Package archives (for vterm, the agent panel's terminal).
+;; Package archives (for vterm, the agentty panel's terminal).
 (require 'package)
 (add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
 (package-initialize)
 
-;; Zenith: a clean, Zed-like IDE powered by agentty.
-(add-to-list 'load-path (expand-file-name "zenith" user-emacs-directory))
-(require 'zenith)
+;; agentty-mode: a clean, Zed-like IDE powered by agentty.
+(add-to-list 'load-path (expand-file-name "agentty-mode" user-emacs-directory))
+(require 'agentty)
 
 ;; Fleury theme (warm bronze/amber, by Ayush Bhat) -- 1ay1/fleury-emacs-theme.
 (add-to-list 'custom-theme-load-path
@@ -28,13 +28,13 @@
 (load-theme 'fleury t)
 
 ;; Enable AFTER startup finishes, so Emacs's own startup window setup doesn't
-;; clobber Zenith's docks.  `emacs-startup-hook' runs after the frame + initial
+;; clobber the docks.  `emacs-startup-hook' runs after the frame + initial
 ;; buffers are in place.
 (add-hook 'emacs-startup-hook
           (lambda ()
-            (zenith-mode 1)
+            (agentty-mode 1)
             ;; Keep point in the Explorer (file tree) on startup.
-            (when-let ((w (zenith-layout-window 'explorer)))
+            (when-let ((w (agentty-layout-window 'explorer)))
               (select-window w))))
 
 ;;; init.el ends here

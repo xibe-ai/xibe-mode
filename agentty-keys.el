@@ -1,0 +1,26 @@
+;;; agentty-keys.el --- The one place keybindings live  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: Apache-2.0
+
+;;; Commentary:
+;; Zed-style keymap for `agentty-mode'.  Single owner of agentty bindings.
+
+;;; Code:
+
+(defvar agentty-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-p")       #'agentty-find-file)          ; Zed: Cmd-P
+    (define-key m (kbd "C-S-p")     #'agentty-palette)            ; Zed: Cmd-Shift-P
+    (define-key m (kbd "C-b")       #'agentty-explorer-toggle)    ; Zed: Cmd-B
+    (define-key m (kbd "C-\\")      #'agentty-toggle)       ; agent panel
+    (define-key m (kbd "C-S-e")     #'agentty-explorer-reveal)    ; reveal in tree
+    (define-key m (kbd "C-c a a")   #'agentty-toggle)
+    (define-key m (kbd "C-c a r")   #'agentty-restart)
+    (define-key m (kbd "C-c a s")   #'agentty-send-region)
+    (define-key m (kbd "C-c a d")   #'agentty-send-defun)
+    (define-key m (kbd "C-c a f")   #'agentty-send-buffer)
+    (define-key m (kbd "C-c o")     #'agentty-workspace-open)
+    m)
+  "Keymap for `agentty-mode'.")
+
+(provide 'agentty-keys)
+;;; agentty-keys.el ends here
