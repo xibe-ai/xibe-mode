@@ -13,12 +13,9 @@
       window-resize-pixelwise t)
 (setq-default line-spacing nil)
 
-;; Package archives (for vterm, the agentty panel's terminal).
-(require 'package)
-(add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
-(package-initialize)
-
-;; agentty-mode: a clean, Zed-like IDE powered by agentty.
+;; agentty-mode: a clean, Zed-like IDE powered by agentty.  It has no external
+;; package dependencies -- the Agent dock renders natively, so no melpa/vterm
+;; bootstrap is needed here.
 (add-to-list 'load-path (expand-file-name "agentty-mode" user-emacs-directory))
 (require 'agentty)
 

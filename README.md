@@ -96,7 +96,7 @@ Clone and add to your `load-path`:
 ```elisp
 (add-to-list 'load-path "/path/to/agentty-mode")
 (require 'agentty)
-(agentty-mode 1)          ; global; opens the Explorer on the current project
+(agentty-mode 1)          ; global; opens the Explorer + agentty on the project
 ```
 
 Or open a specific project:
