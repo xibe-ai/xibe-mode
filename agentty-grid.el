@@ -361,11 +361,25 @@ at the end (bottom visible) but whose point stopped shy of point-max
           (agentty-grid--replay ops))))
     (dolist (w tails)
       (set-window-point w (point-max))
-      ;; Residual partial-line vscroll at the tail hides the last row — the
-      ;; composer's bottom border.  Clearing it only for tail windows never
-      ;; touches an in-flight gesture (a scrolling user isn't at the tail).
-      (unless (zerop (window-vscroll w))
-        (set-window-vscroll w 0)))))
+      ;; HARD PIN (only while the wheel is quiet — never fight a gesture):
+      ;; place the last NON-BLANK line exactly at the window's bottom edge.
+      ;; Native follow only scrolls minimally, which can leave the end
+      ;; mid-window; and the live surface is padded with trailing blank
+      ;; rows, so pinning raw point-max shows a blank gap under the status
+      ;; bar.  Anchor on the real content end instead.
+      (when (agentty-grid--wheel-quiet-p)
+        (let* ((eff-end (save-excursion
+                          (goto-char (point-max))
+                          (skip-chars-backward " \t\n")
+                          (line-end-position)))
+               (want (save-excursion
+                       (goto-char eff-end)
+                       (forward-line (- (1- (window-body-height w))))
+                       (line-beginning-position))))
+          (unless (eq (window-start w) want)
+            (set-window-start w want t))
+          (unless (zerop (window-vscroll w))
+            (set-window-vscroll w 0)))))))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
