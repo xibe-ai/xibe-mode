@@ -202,31 +202,30 @@ they stopped, the app's render loop went quiet."
         (insert "\n") (setq have (1+ have)))
       (when (< have n) (insert (make-string (- n have) ?\n))))))
 
-(defvar-local agentty-grid--cur-row nil
-  "Row the point's line corresponds to, DURING a replay batch only.
-Lets consecutive ops hop relatively (O(Δrow), usually 1) instead of
-walking from home every op (O(row) — hundreds of lines per op for
-frames deep in the live region).  Structure edits (resize/clear/commit)
-invalidate it; patches never add/remove newlines so it stays exact.")
-
 (defun agentty-grid--goto-line (row)
   "Move point to the start of live-region line ROW (0-based), creating it.
-Uses the batch row cursor for a relative hop when valid; falls back to
-an absolute walk from home.  `forward-line' reports the shortfall and
-we pad exactly that many newlines — no line counting."
-  (let ((short
-         (if (and agentty-grid--cur-row (>= row agentty-grid--cur-row))
-             (progn (beginning-of-line)
-                    (forward-line (- row agentty-grid--cur-row)))
-           (goto-char (agentty-grid--home-pos))
-           (forward-line row))))
-    (when (> short 0)
+ABSOLUTE addressing from home, every op (rows arrive in arbitrary
+order — no relative cursor; and never back-walk from eob — both
+corrupted the surface, caught by the oracle fuzzer).  Padding is
+deterministic: normalize the region to end in a newline, then
+`forward-line's shortfall IS the number of missing lines exactly."
+  (goto-char (agentty-grid--home-pos))
+  (let ((short (forward-line row)))
+    (unless (and (zerop short) (bolp))
+      ;; Region doesn't have row+1 physical lines.  Normalize: ensure the
+      ;; buffer ends in a newline (the pad-trim removes it), so every
+      ;; existing line is complete; then forward-line's arithmetic is
+      ;; exact: re-walk reports shortfall S = lines still missing.
       (goto-char (point-max))
-      (unless (bolp) (insert "\n") (setq short (1- short)))
-      (insert (make-string short ?\n))
-      (forward-line (- short)))
-    (beginning-of-line)
-    (setq agentty-grid--cur-row row)))
+      (unless (or (= (point-min) (point-max)) (bolp)) (insert "\n"))
+      (goto-char (agentty-grid--home-pos))
+      (let ((missing (forward-line row)))
+        (when (> missing 0)
+          (goto-char (point-max))
+          (insert (make-string missing ?\n))))
+      (goto-char (agentty-grid--home-pos))
+      (forward-line row))
+    (beginning-of-line)))
 
 (defun agentty-grid--patch (row col text face)
   "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE."
@@ -276,20 +275,30 @@ this is what keeps scroll positions in history stable across full repaints."
 
 (defun agentty-grid--commit (n)
   "Freeze the top N live lines into history: bump the home marker.
-O(1); no text moves, nothing repaints, and every scroll position above the
-boundary stays anchored to text that will never change again."
+O(1); no text moves, nothing repaints, and every scroll position above
+the boundary stays anchored to text that will never change again.
+Every committed row must be NEWLINE-TERMINATED: if the boundary lands
+at eob on an unterminated line (pad-trim strips final newlines), add
+the newline — otherwise the next live row 0 would concatenate onto the
+last history row (oracle-caught off-by-one)."
   (when (> n 0)
     (agentty-grid--ensure-lines n)
     (let ((pos (save-excursion
                  (goto-char (agentty-grid--home-pos))
-                 (forward-line n)
+                 (let ((short (forward-line n)))
+                   (when (or (> short 0) (not (bolp)))
+                     ;; boundary beyond existing lines: pad the EXACT
+                     ;; shortfall (short missing lines, +1 newline if the
+                     ;; last line is unterminated) — one newline was not
+                     ;; enough when committing multiple blank rows.
+                     (goto-char (point-max))
+                     (insert (make-string (+ short (if (bolp) 0 1)) ?\n))))
                  (point))))
       (set-marker agentty-grid--home pos)
       (setq agentty-grid--surface (max 0 (- agentty-grid--surface n))))))
 
 (defun agentty-grid--replay (ops)
   "Apply the C decoder's OPS to the buffer."
-  (setq agentty-grid--cur-row nil)      ; fresh batch → fresh row cursor
   (cl-loop for op across ops do
     (let ((head (aref op 0)))
       (cond
@@ -298,15 +307,9 @@ boundary stays anchored to text that will never change again."
                               (let ((tri (aref op 3)))
                                 (and tri (agentty-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
-       ((equal head "resize")
-        (setq agentty-grid--cur-row nil)
-        (agentty-grid--resize (aref op 1)))
-       ((equal head "clear")
-        (setq agentty-grid--cur-row nil)
-        (agentty-grid--clear))
-       ((equal head "commit")
-        (setq agentty-grid--cur-row nil)
-        (agentty-grid--commit (aref op 1)))))))
+       ((equal head "resize") (agentty-grid--resize (aref op 1)))
+       ((equal head "clear")  (agentty-grid--clear))
+       ((equal head "commit") (agentty-grid--commit (aref op 1)))))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -400,18 +403,20 @@ handles tail follow."
       (save-excursion
         (dolist (ops chunks)
           (agentty-grid--replay ops))
-        ;; TRIM the trailing pad AND the final newline.  Keeping a trailing
-        ;; newline leaves point-max on a phantom EMPTY line below the status
-        ;; bar: the pin puts the status bar at the bottom edge, redisplay
-        ;; then scrolls one row down to show window-point on the phantom
-        ;; line, the next reconcile pins back up — the "last row keeps
-        ;; hiding and showing" oscillation.  With no trailing newline,
-        ;; point-max IS the content end and the two mechanisms agree.
-        (goto-char (point-max))
-        (skip-chars-backward " \t\n")
-        (end-of-line)
-        (when (< (point) (point-max))
-          (delete-region (point) (point-max)))))
+        ;; TRIM the trailing pad — but NEVER into committed history.  The
+        ;; trim previously ignored the home marker: committing blank rows
+        ;; (maya commits whatever scrolled off, blanks included) left
+        ;; history whose tail is blank, the trim deleted it, and the home
+        ;; marker collapsed backwards.  From then on every live row sat N
+        ;; rows higher than maya's committed-row accounting — permanent
+        ;; row-offset corruption of the composer/status bar (oracle-caught).
+        (let ((home (agentty-grid--home-pos)))
+          (goto-char (point-max))
+          (skip-chars-backward " \t\n")
+          (end-of-line)
+          (let ((keep (max (point) home)))
+            (when (< keep (point-max))
+              (delete-region keep (point-max)))))))
     (agentty-grid--reconcile-views old-max)))
 
 (defun agentty-grid--flush (buf)
