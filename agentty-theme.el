@@ -157,6 +157,10 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
   ;; selected/unselected window contrast: dim the inactive modeline
   (set-face-attribute 'mode-line-inactive nil :box nil)
   (ignore-errors (set-face-attribute 'mode-line nil :box nil))
+  ;; minibuffer: cap growth (tall completion lists get a quarter of the
+  ;; frame, not half) — combined with dock height-preservation this keeps
+  ;; the minibuffer from eating the panes above it.
+  (setq max-mini-window-height 0.25)
   ;; smooth sub-line scrolling everywhere it exists
   (when (fboundp 'pixel-scroll-precision-mode)
     (pixel-scroll-precision-mode 1)))

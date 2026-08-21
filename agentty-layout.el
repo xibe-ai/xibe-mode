@@ -48,9 +48,17 @@
                buffer
                `((side . ,side) (slot . ,slot)
                  (window-width . ,width)
-                 (preserve-size . (t . nil))
+                 ;; preserve WIDTH and HEIGHT: when the minibuffer grows
+                 ;; (tall completion, long prompts) Emacs takes rows from
+                 ;; the windows above — height preservation steers that
+                 ;; shrink to the editor area so the docks keep their
+                 ;; full height instead of losing their bottom rows.
+                 (preserve-size . (t . t))
                  (window-parameters . ((no-delete-other-windows . t)
                                        (no-other-window . nil)))))))
+    (when win
+      (window-preserve-size win nil t)   ; height
+      (window-preserve-size win t t))    ; width
     (when (and win select) (select-window win))
     win))
 
