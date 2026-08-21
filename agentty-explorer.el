@@ -1,125 +1,319 @@
-;;; agentty-explorer.el --- File-tree sidebar  -*- lexical-binding: t; -*-
+;;; agentty-explorer.el --- Zed-style file-tree sidebar  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
-;; A purpose-built, Zed-clean file tree for the Explorer dock.  Renders the
-;; workspace with `insert' + text properties (no generic tree library), tracks
-;; expanded directories, and paints git-dirty files with a distinct face.
-;; RET / mouse-1 opens a file (in the editor area) or toggles a directory.
+;; A purpose-built, Zed-quality file tree for the Explorer dock.
+;;
+;; Design (what makes it feel native):
+;;  • INCREMENTAL rendering — expanding/collapsing a directory inserts or
+;;    deletes exactly that subtree's lines.  No full repaint, no flicker,
+;;    point and scroll position never move under you.
+;;  • Point preservation BY PATH — a refresh puts you back on the same
+;;    entry, not the same line number.
+;;  • ASYNC git status — the tree paints instantly; dirty/untracked colors
+;;    arrive when git answers (never blocks the UI).
+;;  • Auto-refresh via file notifications on expanded directories,
+;;    debounced, position-preserving.
+;;  • File operations: new file / new dir / rename / delete / copy path.
+;;  • Zed-style look: chevrons, faint indent guides, dirs-first sorting,
+;;    git colors on names, no line numbers, no mode line.
 
 ;;; Code:
 
 (require 'agentty-workspace)
 (require 'agentty-layout)
 (require 'subr-x)
+(require 'filenotify)
+
+;;;; faces ---------------------------------------------------------------------
 
 (defface agentty-explorer-dir
   '((t :inherit font-lock-function-name-face :weight semibold))
-  "Directories in the Explorer." :group 'agentty)
+  "Directories." :group 'agentty)
 (defface agentty-explorer-file '((t :inherit default))
-  "Files in the Explorer." :group 'agentty)
-(defface agentty-explorer-dirty '((t :inherit warning))
-  "Git-modified entries in the Explorer." :group 'agentty)
+  "Files." :group 'agentty)
+(defface agentty-explorer-chevron '((t :inherit shadow))
+  "Expand/collapse chevrons." :group 'agentty)
+(defface agentty-explorer-guide
+  '((t :inherit shadow :foreground unspecified))
+  "Indent guides (kept very faint via `agentty-explorer-guide-char')."
+  :group 'agentty)
+(defface agentty-explorer-modified '((t :inherit warning))
+  "Git-modified entries." :group 'agentty)
+(defface agentty-explorer-untracked '((t :inherit success))
+  "Git-untracked entries." :group 'agentty)
+(defface agentty-explorer-ignored '((t :inherit shadow))
+  "Dotfiles and other de-emphasized entries." :group 'agentty)
 (defface agentty-explorer-root
   '((t :inherit mode-line-emphasis :weight bold))
-  "The workspace header line." :group 'agentty)
+  "Workspace header." :group 'agentty)
+
+;;;; options -------------------------------------------------------------------
 
 (defcustom agentty-explorer-ignore
   '(".git" ".hg" ".svn" "node_modules" ".DS_Store" "__pycache__"
-    ".mypy_cache" ".pytest_cache" ".venv" "target" "dist" "build")
-  "Names hidden in the Explorer." :type '(repeat string) :group 'agentty)
+    ".mypy_cache" ".pytest_cache" ".venv" "target" "dist")
+  "Names hidden from the tree." :type '(repeat string) :group 'agentty)
+
+(defcustom agentty-explorer-guide-char "│"
+  "Character used for indent guides (\"\" disables them)."
+  :type 'string :group 'agentty)
+
+(defcustom agentty-explorer-auto-refresh t
+  "Refresh automatically when files change under expanded directories."
+  :type 'boolean :group 'agentty)
 
 (defvar agentty-explorer-buffer-name "*agentty-explorer*")
-(defvar-local agentty-explorer--expanded nil
-  "Hash of absolute dir paths currently expanded.")
-(defvar-local agentty-explorer--dirty nil
-  "Hash of git-dirty absolute paths.")
 
-;;;; git status ---------------------------------------------------------------
+;;;; state ---------------------------------------------------------------------
 
-(defun agentty-explorer--collect-dirty (root)
-  "Return a hash of git-dirty absolute paths under ROOT (empty if not a repo)."
-  (let ((tbl (make-hash-table :test 'equal)))
-    (when (file-directory-p (expand-file-name ".git" root))
-      (with-temp-buffer
-        (let ((default-directory root))
-          (when (zerop (call-process "git" nil t nil
-                                     "status" "--porcelain" "-uall"))
-            (goto-char (point-min))
-            (while (not (eobp))
-              (let ((line (buffer-substring-no-properties
-                           (line-beginning-position) (line-end-position))))
-                (when (> (length line) 3)
-                  (let ((path (expand-file-name (substring line 3) root)))
-                    (puthash (directory-file-name path) t tbl)
-                    ;; mark ancestor dirs dirty too, up to root
-                    (let ((d (file-name-directory path)))
-                      (while (and d (string-prefix-p root d))
-                        (puthash (directory-file-name d) t tbl)
-                        (setq d (file-name-directory
-                                 (directory-file-name d))))))))
-              (forward-line 1))))))
-    tbl))
+(defvar-local agentty-explorer--expanded nil "Hash: expanded dir paths.")
+(defvar-local agentty-explorer--git nil
+  "Hash: path → git state symbol (`modified' or `untracked').")
+(defvar-local agentty-explorer--git-proc nil "In-flight git process.")
+(defvar-local agentty-explorer--watches nil "List of filenotify descriptors.")
+(defvar-local agentty-explorer--refresh-timer nil "Debounce timer.")
 
-;;;; rendering ----------------------------------------------------------------
+;;;; git status (async) --------------------------------------------------------
+
+(defun agentty-explorer--git-refresh (root)
+  "Start an async git-status collection for ROOT; repaint colors on arrival."
+  (when (process-live-p agentty-explorer--git-proc)
+    (kill-process agentty-explorer--git-proc))
+  (when (file-directory-p (expand-file-name ".git" root))
+    (let ((buf (current-buffer))
+          (out (generate-new-buffer " *agentty-git*")))
+      (setq agentty-explorer--git-proc
+            (make-process
+             :name "agentty-explorer-git" :buffer out :noquery t
+             :command '("git" "status" "--porcelain" "-uall")
+             :sentinel
+             (lambda (proc _ev)
+               (when (and (eq (process-status proc) 'exit)
+                          (buffer-live-p buf))
+                 (let ((tbl (make-hash-table :test 'equal)))
+                   (when (zerop (process-exit-status proc))
+                     (with-current-buffer (process-buffer proc)
+                       (goto-char (point-min))
+                       (while (not (eobp))
+                         (let* ((line (buffer-substring-no-properties
+                                       (line-beginning-position)
+                                       (line-end-position)))
+                                (state (and (> (length line) 3)
+                                            (if (string-prefix-p "??" line)
+                                                'untracked 'modified)))
+                                (path (and state
+                                           (expand-file-name
+                                            (string-trim (substring line 3)
+                                                         "\"" "\"")
+                                            root))))
+                           (when path
+                             (puthash (directory-file-name path) state tbl)
+                             ;; ancestors inherit the strongest child state
+                             (let ((d (file-name-directory path)))
+                               (while (and d (string-prefix-p root d)
+                                           (> (length d) (length root)))
+                                 (let ((key (directory-file-name d)))
+                                   (unless (eq (gethash key tbl) 'modified)
+                                     (puthash key state tbl)))
+                                 (setq d (file-name-directory
+                                          (directory-file-name d)))))))
+                         (forward-line 1))))
+                   (kill-buffer (process-buffer proc))
+                   (with-current-buffer buf
+                     (setq agentty-explorer--git tbl)
+                     (agentty-explorer--repaint-faces)))))))
+      (with-current-buffer out (setq default-directory root)))))
+
+(defun agentty-explorer--face-for (abs dirp)
+  "Face for entry ABS (directory when DIRP)."
+  (pcase (and agentty-explorer--git
+              (gethash (directory-file-name abs) agentty-explorer--git))
+    ('modified 'agentty-explorer-modified)
+    ('untracked 'agentty-explorer-untracked)
+    (_ (cond ((string-prefix-p "." (file-name-nondirectory
+                                    (directory-file-name abs)))
+              'agentty-explorer-ignored)
+             (dirp 'agentty-explorer-dir)
+             (t 'agentty-explorer-file)))))
+
+(defun agentty-explorer--repaint-faces ()
+  "Re-face every visible row from the current git table (no re-layout)."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (when-let* ((abs (get-text-property (point) 'agentty-path)))
+          (let* ((dirp (get-text-property (point) 'agentty-dir))
+                 (face (agentty-explorer--face-for abs dirp))
+                 (beg (+ (line-beginning-position)
+                         (or (get-text-property (point) 'agentty-name-col) 0))))
+            (put-text-property beg (line-end-position) 'face face)))
+        (forward-line 1)))))
+
+;;;; tree rendering (incremental) ---------------------------------------------
 
 (defun agentty-explorer--list (dir)
-  "Sorted (dirs first) child entries of DIR, ignoring noise."
+  "Child entries of DIR: dirs first, each case-insensitively sorted."
   (let (dirs files)
     (dolist (name (ignore-errors (directory-files dir nil nil t)))
       (unless (or (member name '("." ".."))
                   (member name agentty-explorer-ignore))
         (let ((abs (expand-file-name name dir)))
           (if (file-directory-p abs) (push abs dirs) (push abs files)))))
-    (append (sort dirs #'string<) (sort files #'string<))))
+    (let ((by-name (lambda (a b) (string-lessp (downcase a) (downcase b)))))
+      (append (sort dirs by-name) (sort files by-name)))))
 
-(defun agentty-explorer--insert-entry (abs depth)
-  "Insert one tree row for ABS at DEPTH."
+(defun agentty-explorer--row (abs depth)
+  "Return the propertized row string for ABS at DEPTH (with newline)."
   (let* ((dirp (file-directory-p abs))
          (name (file-name-nondirectory (directory-file-name abs)))
          (open (and dirp (gethash abs agentty-explorer--expanded)))
-         (dirty (gethash (directory-file-name abs) agentty-explorer--dirty))
-         (indent (make-string (* 2 depth) ?\s))
-         (chevron (cond ((not dirp) "  ") (open "▾ ") (t "▸ ")))
-         (face (cond (dirty 'agentty-explorer-dirty)
-                     (dirp 'agentty-explorer-dir)
-                     (t 'agentty-explorer-file)))
-         (label (concat indent chevron name (if dirp "/" ""))))
-    (insert (propertize label
-                        'face face
-                        'agentty-path abs
-                        'agentty-dir dirp
-                        'agentty-depth depth
-                        'mouse-face 'highlight
-                        'help-echo abs)
-            "\n")
-    (when open
-      (dolist (child (agentty-explorer--list abs))
-        (agentty-explorer--insert-entry child (1+ depth))))))
+         (guide (if (string-empty-p agentty-explorer-guide-char) "  "
+                  (concat (propertize agentty-explorer-guide-char
+                                      'face 'agentty-explorer-guide)
+                          " ")))
+         (indent (mapconcat (lambda (_) guide) (number-sequence 1 depth) ""))
+         (chevron (propertize (cond ((not dirp) "  ") (open "▾ ") (t "▸ "))
+                              'face 'agentty-explorer-chevron))
+         (name-col (+ (* 2 depth) 2))
+         (label (propertize (concat name (if dirp "/" ""))
+                            'face (agentty-explorer--face-for abs dirp))))
+    (propertize (concat indent chevron label "\n")
+                'agentty-path abs
+                'agentty-dir dirp
+                'agentty-depth depth
+                'agentty-name-col name-col
+                'mouse-face 'highlight
+                'help-echo (abbreviate-file-name abs))))
+
+(defun agentty-explorer--insert-subtree (dir depth)
+  "Insert rows for DIR's children (recursing into expanded ones) at point."
+  (dolist (child (agentty-explorer--list dir))
+    (insert (agentty-explorer--row child depth))
+    (when (and (file-directory-p child)
+               (gethash child agentty-explorer--expanded))
+      (agentty-explorer--insert-subtree child (1+ depth)))))
+
+(defun agentty-explorer--subtree-end ()
+  "End position of the subtree under the dir row at point."
+  (let ((depth (or (get-text-property (point) 'agentty-depth) 0)))
+    (save-excursion
+      (forward-line 1)
+      (while (and (not (eobp))
+                  (let ((d (get-text-property (point) 'agentty-depth)))
+                    (and d (> d depth))))
+        (forward-line 1))
+      (point))))
+
+(defun agentty-explorer--toggle-dir ()
+  "Expand/collapse the directory row at point, incrementally."
+  (let* ((abs (get-text-property (line-beginning-position) 'agentty-path))
+         (depth (get-text-property (line-beginning-position) 'agentty-depth))
+         (inhibit-read-only t))
+    (when (and abs (get-text-property (line-beginning-position) 'agentty-dir))
+      (save-excursion
+        (beginning-of-line)
+        (if (gethash abs agentty-explorer--expanded)
+            ;; COLLAPSE: drop the subtree lines, flip the chevron.
+            (progn
+              (remhash abs agentty-explorer--expanded)
+              (delete-region (save-excursion (forward-line 1) (point))
+                             (agentty-explorer--subtree-end))
+              (delete-region (point) (line-end-position))
+              (insert (string-remove-suffix "\n"
+                       (agentty-explorer--row abs depth))))
+          ;; EXPAND: flip the chevron, splice the children in.
+          (puthash abs t agentty-explorer--expanded)
+          (delete-region (point) (line-end-position))
+          (insert (string-remove-suffix "\n"
+                   (agentty-explorer--row abs depth)))
+          (forward-line 1)
+          (agentty-explorer--insert-subtree abs (1+ depth))))
+      (agentty-explorer--sync-watches))))
+
+;;;; full refresh (path-preserving) -------------------------------------------
+
+(defun agentty-explorer--goto-path (path)
+  "Move point to PATH's row; return non-nil on success."
+  (let ((pos (point-min)) found)
+    (while (and (not found)
+                (setq pos (text-property-not-all pos (point-max)
+                                                 'agentty-path nil)))
+      (if (equal (get-text-property pos 'agentty-path) path)
+          (setq found pos)
+        (setq pos (or (next-single-property-change pos 'agentty-path)
+                      (point-max)))))
+    (when found (goto-char found) (beginning-of-line) t)))
 
 (defun agentty-explorer-refresh ()
-  "Repaint the Explorer for the active workspace, preserving point."
+  "Repaint the whole tree, keeping point on the same entry."
   (interactive)
   (let ((buf (get-buffer agentty-explorer-buffer-name)))
     (when buf
       (with-current-buffer buf
         (let* ((root (agentty-workspace-ensure))
-               (line (line-number-at-pos))
+               (at (get-text-property (line-beginning-position) 'agentty-path))
+               (start (window-start (get-buffer-window buf t)))
                (inhibit-read-only t))
-          (setq agentty-explorer--dirty (agentty-explorer--collect-dirty root))
           (erase-buffer)
-          (insert (propertize (concat "  " (upcase (or (agentty-workspace-name) "")))
-                              'face 'agentty-explorer-root)
-                  "\n")
-          (dolist (child (agentty-explorer--list root))
-            (agentty-explorer--insert-entry child 0))
+          (insert (propertize
+                   (concat "  " (upcase (or (agentty-workspace-name) "")) "\n")
+                   'face 'agentty-explorer-root))
+          (agentty-explorer--insert-subtree root 0)
           (goto-char (point-min))
-          (forward-line (1- (min line (line-number-at-pos (point-max))))))))))
+          (when at (agentty-explorer--goto-path at))
+          (when-let* ((win (get-buffer-window buf t)))
+            (when start (set-window-start win (min start (point-max)) t)))
+          (agentty-explorer--git-refresh root)
+          (agentty-explorer--sync-watches))))))
 
-;;;; actions ------------------------------------------------------------------
+;;;; auto refresh --------------------------------------------------------------
+
+(defun agentty-explorer--schedule-refresh ()
+  (when (and agentty-explorer-auto-refresh
+             (not (timerp agentty-explorer--refresh-timer)))
+    (setq agentty-explorer--refresh-timer
+          (run-with-timer
+           0.3 nil
+           (lambda (buf)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (setq agentty-explorer--refresh-timer nil)
+                 (agentty-explorer-refresh))))
+           (current-buffer)))))
+
+(defun agentty-explorer--sync-watches ()
+  "Watch the root + every expanded dir; drop watches for collapsed ones."
+  (when (and agentty-explorer-auto-refresh (fboundp 'file-notify-add-watch))
+    (mapc #'file-notify-rm-watch agentty-explorer--watches)
+    (setq agentty-explorer--watches nil)
+    (let ((buf (current-buffer))
+          (dirs (cons (agentty-workspace-ensure)
+                      (and agentty-explorer--expanded
+                           (hash-table-keys agentty-explorer--expanded)))))
+      (dolist (d dirs)
+        (when (file-directory-p d)
+          (ignore-errors
+            (push (file-notify-add-watch
+                   d '(change)
+                   (lambda (_ev)
+                     (when (buffer-live-p buf)
+                       (with-current-buffer buf
+                         (agentty-explorer--schedule-refresh)))))
+                  agentty-explorer--watches)))))))
+
+;;;; actions -------------------------------------------------------------------
 
 (defun agentty-explorer--path-at-point ()
   (get-text-property (line-beginning-position) 'agentty-path))
+
+(defun agentty-explorer--dir-at-point ()
+  "Directory context for file ops: dir at point, or parent of file at point."
+  (let ((abs (agentty-explorer--path-at-point)))
+    (cond ((null abs) (agentty-workspace-ensure))
+          ((get-text-property (line-beginning-position) 'agentty-dir) abs)
+          (t (file-name-directory abs)))))
 
 (defun agentty-explorer-open ()
   "Open the file at point in the editor area, or toggle the directory."
@@ -127,31 +321,106 @@
   (let ((abs (agentty-explorer--path-at-point)))
     (when abs
       (if (get-text-property (line-beginning-position) 'agentty-dir)
-          (progn
-            (if (gethash abs agentty-explorer--expanded)
-                (remhash abs agentty-explorer--expanded)
-              (puthash abs t agentty-explorer--expanded))
-            (agentty-explorer-refresh))
-        ;; open the file in a non-side window (the editor area)
+          (agentty-explorer--toggle-dir)
         (let ((win (or (get-window-with-predicate
                         (lambda (w) (not (window-parameter w 'window-side))))
                        (selected-window))))
           (select-window win)
           (find-file abs))))))
 
-(defun agentty-explorer-next () (interactive) (forward-line 1))
-(defun agentty-explorer-prev () (interactive) (forward-line -1))
+(defun agentty-explorer-toggle-node ()
+  "TAB: toggle the dir at point (no-op on files)."
+  (interactive)
+  (when (get-text-property (line-beginning-position) 'agentty-dir)
+    (agentty-explorer--toggle-dir)))
+
+(defun agentty-explorer-collapse-all ()
+  "Collapse every expanded directory."
+  (interactive)
+  (clrhash agentty-explorer--expanded)
+  (agentty-explorer-refresh))
+
+(defun agentty-explorer-up ()
+  "Move to the parent directory's row."
+  (interactive)
+  (let ((depth (or (get-text-property (line-beginning-position)
+                                      'agentty-depth) 0)))
+    (when (> depth 0)
+      (while (and (zerop (forward-line -1))
+                  (let ((d (get-text-property (point) 'agentty-depth)))
+                    (or (null d) (>= d depth))))))))
+
+(defun agentty-explorer-new-file (name)
+  "Create file NAME under the directory at point and open it."
+  (interactive (list (read-string "New file: ")))
+  (let ((abs (expand-file-name name (agentty-explorer--dir-at-point))))
+    (make-empty-file abs t)
+    (agentty-explorer-refresh)
+    (agentty-explorer--goto-path abs)
+    (agentty-explorer-open)))
+
+(defun agentty-explorer-new-dir (name)
+  "Create directory NAME under the directory at point."
+  (interactive (list (read-string "New directory: ")))
+  (let ((abs (expand-file-name name (agentty-explorer--dir-at-point))))
+    (make-directory abs t)
+    (agentty-explorer-refresh)
+    (agentty-explorer--goto-path abs)))
+
+(defun agentty-explorer-rename ()
+  "Rename the entry at point."
+  (interactive)
+  (when-let* ((abs (agentty-explorer--path-at-point)))
+    (let* ((new (read-string "Rename to: " (file-name-nondirectory
+                                            (directory-file-name abs))))
+           (dest (expand-file-name new (file-name-directory
+                                        (directory-file-name abs)))))
+      (rename-file abs dest 1)
+      (agentty-explorer-refresh)
+      (agentty-explorer--goto-path dest))))
+
+(defun agentty-explorer-delete ()
+  "Delete the entry at point (confirming; dirs go to trash when possible)."
+  (interactive)
+  (when-let* ((abs (agentty-explorer--path-at-point)))
+    (when (yes-or-no-p (format "Delete %s? "
+                               (file-name-nondirectory
+                                (directory-file-name abs))))
+      (if (file-directory-p abs)
+          (delete-directory abs t t)
+        (delete-file abs t))
+      (agentty-explorer-refresh))))
+
+(defun agentty-explorer-copy-path ()
+  "Copy the workspace-relative path of the entry at point."
+  (interactive)
+  (when-let* ((abs (agentty-explorer--path-at-point)))
+    (let ((rel (file-relative-name abs (agentty-workspace-ensure))))
+      (kill-new rel)
+      (message "Copied: %s" rel))))
+
+;;;; mode ----------------------------------------------------------------------
 
 (defvar agentty-explorer-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "RET") #'agentty-explorer-open)
-    (define-key m [mouse-1]   (lambda (e) (interactive "e")
-                                (mouse-set-point e) (agentty-explorer-open)))
-    (define-key m (kbd "n")   #'agentty-explorer-next)
-    (define-key m (kbd "p")   #'agentty-explorer-prev)
-    (define-key m (kbd "g")   #'agentty-explorer-refresh)
-    (define-key m (kbd "q")   (lambda () (interactive)
-                                (agentty-layout-hide 'explorer)))
+    (define-key m (kbd "RET")   #'agentty-explorer-open)
+    (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
+    (define-key m [mouse-1]     (lambda (e) (interactive "e")
+                                  (mouse-set-point e) (agentty-explorer-open)))
+    (define-key m (kbd "n")     #'next-line)
+    (define-key m (kbd "p")     #'previous-line)
+    (define-key m (kbd "j")     #'next-line)
+    (define-key m (kbd "k")     #'previous-line)
+    (define-key m (kbd "u")     #'agentty-explorer-up)
+    (define-key m (kbd "c")     #'agentty-explorer-collapse-all)
+    (define-key m (kbd "g")     #'agentty-explorer-refresh)
+    (define-key m (kbd "a")     #'agentty-explorer-new-file)
+    (define-key m (kbd "A")     #'agentty-explorer-new-dir)
+    (define-key m (kbd "r")     #'agentty-explorer-rename)
+    (define-key m (kbd "d")     #'agentty-explorer-delete)
+    (define-key m (kbd "y")     #'agentty-explorer-copy-path)
+    (define-key m (kbd "q")     (lambda () (interactive)
+                                  (agentty-layout-hide 'explorer)))
     m)
   "Keymap for `agentty-explorer-mode'.")
 
@@ -160,8 +429,20 @@
   (setq-local buffer-read-only t
               cursor-in-non-selected-windows nil
               mode-line-format nil
+              truncate-lines t
               agentty-explorer--expanded (make-hash-table :test 'equal))
-  (hl-line-mode 1))
+  ;; A tree is not a numbered document.
+  (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
+  (setq-local display-line-numbers nil)
+  (hl-line-mode 1)
+  (add-hook 'kill-buffer-hook
+            (lambda ()
+              (mapc #'file-notify-rm-watch agentty-explorer--watches)
+              (when (timerp agentty-explorer--refresh-timer)
+                (cancel-timer agentty-explorer--refresh-timer)))
+            nil t))
+
+;;;; entry points (stable API used by agentty-layout) --------------------------
 
 (defun agentty-explorer-buffer ()
   "Return the Explorer buffer, creating + rendering it if needed."
@@ -190,18 +471,19 @@
       (setq file (expand-file-name file))
       (let ((buf (agentty-explorer-buffer))
             (root (agentty-workspace-ensure)))
-        ;; expand every ancestor directory between root and the file
         (with-current-buffer buf
+          ;; expand every ancestor between root and the file, then refresh
           (let ((d (file-name-directory file)))
-            (while (and d (string-prefix-p root d))
+            (while (and d (string-prefix-p root d)
+                        (> (length d) (length root)))
               (puthash (directory-file-name d) t agentty-explorer--expanded)
               (setq d (file-name-directory (directory-file-name d)))))
           (agentty-explorer-refresh))
         (agentty-explorer-show)
         (with-current-buffer buf
-          (goto-char (point-min))
-          (when (search-forward (file-name-nondirectory file) nil t)
-            (beginning-of-line)))))))
+          (agentty-explorer--goto-path file)
+          (when-let* ((win (get-buffer-window buf t)))
+            (set-window-point win (point))))))))
 
 (provide 'agentty-explorer)
 ;;; agentty-explorer.el ends here
