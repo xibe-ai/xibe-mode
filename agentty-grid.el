@@ -202,10 +202,34 @@ starved the event loop so scrolling could not move."
                          (when snap
                            (goto-char beg)
                            (when (zerop (forward-line y))
-                             (let ((bol (point)))
-                               (delete-region bol (line-end-position))
-                               (goto-char bol)
-                               (insert (aref snap 0))
+                             (let* ((bol (point))
+                                    (eol (line-end-position))
+                                    (new (aref snap 0))
+                                    (old (buffer-substring-no-properties bol eol)))
+                               ;; Replace the line's text ONLY where it differs.
+                               ;; delete-region+insert destroys and recreates the
+                               ;; line, invalidating Emacs's glyph matrix for it
+                               ;; and forcing a repaint -- with streaming that is
+                               ;; constant line churn, i.e. the blink.  A
+                               ;; character-level replace touches just the run
+                               ;; that changed and leaves the rest untouched.
+                               (unless (string= old new)
+                                 (if (= (length old) (length new))
+                                     (let ((n (length new)) (i 0))
+                                       ;; skip common prefix / suffix
+                                       (while (and (< i n) (eq (aref old i) (aref new i)))
+                                         (setq i (1+ i)))
+                                       (let ((j n))
+                                         (while (and (> j i)
+                                                     (eq (aref old (1- j)) (aref new (1- j))))
+                                           (setq j (1- j)))
+                                         (when (< i j)
+                                           (goto-char (+ bol i))
+                                           (delete-region (+ bol i) (+ bol j))
+                                           (insert (substring new i j)))))
+                                   (delete-region bol eol)
+                                   (goto-char bol)
+                                   (insert new)))
                                (agentty-grid--apply-spans bol (aref snap 1)))))))))))
       ;; Restore views outside inhibit-redisplay (window positioning needs it).
       ;; Crucially, only MOVE a window that is actually in the wrong place.
