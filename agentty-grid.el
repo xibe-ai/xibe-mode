@@ -458,30 +458,105 @@ handles tail follow."
 
 ;;;; input ---------------------------------------------------------------------
 
+(defun agentty-grid--decompose (k)
+  "Return (BASIC . MODS) for key event K.
+`event-basic-type' returns NIL for shift-modified SYMBOL events
+(S-return, S-up, S-f5 — it only strips C-/M- from symbol names), which
+is precisely why S-Tab was dead.  Parse the symbol name ourselves."
+  (if (symbolp k)
+      (let ((name (symbol-name k)) (mods nil))
+        (while (string-match "\\`\\([CMSsHA]\\)-" name)
+          (push (pcase (match-string 1 name)
+                  ("C" 'control) ("M" 'meta) ("S" 'shift)
+                  ("s" 'super) ("H" 'hyper) ("A" 'alt))
+                mods)
+          (setq name (substring name 2)))
+        (cons (intern name) mods))
+    (cons (event-basic-type k) (event-modifiers k))))
+
+(defun agentty-grid--mod-code (mods)
+  "xterm modifier parameter for MODS (1 = none): 1+shift +2*alt +4*ctrl."
+  (+ 1
+     (if (memq 'shift mods) 1 0)
+     (if (memq 'meta mods) 2 0)
+     (if (memq 'control mods) 4 0)))
+
 (defun agentty-grid--key->bytes (k)
-  "Encode key event K to terminal bytes.  Never throws."
-  (cond
-   ((integerp k)
-    (let* ((mods (event-modifiers k)) (basic (event-basic-type k)))
+  "Encode key event K to terminal bytes.  Never throws.
+Handles MODIFIED special keys generally (S-tab, C-up, M-left,
+S-return, C-delete, …): the [t] catch-all blocks Emacs's own
+function-key-map downgrades (S-tab→backtab etc.), so events arrive
+here with modifiers attached and must be encoded, not dropped — a
+pcase over bare symbols silently ate every one of them."
+  (let* ((dec   (agentty-grid--decompose k))
+         (basic (car dec))
+         (mods  (cdr dec))
+         (mc    (agentty-grid--mod-code mods)))
+    (cond
+     ;; ── character keys ──
+     ((integerp basic)
       (cond
-       ((and (memq 'control mods) (integerp basic))
+       ((memq 'control mods)
         (let* ((up (if (and (>= basic ?a) (<= basic ?z)) (- basic 32) basic))
                (ctl (cond ((eq basic ?/) 31)
                           ((and (>= up 64) (<= up 95)) (logand up #x1f))
                           ((eq basic ?\s) 0))))
-          (if ctl (string ctl) (if (characterp basic) (string basic) ""))))
-       ((and (memq 'meta mods) (characterp basic)) (concat "\e" (string basic)))
+          (cond
+           ;; C-M-x → ESC + ctrl byte
+           ((and ctl (memq 'meta mods)) (concat "\e" (string ctl)))
+           (ctl (string ctl))
+           ((characterp basic) (string basic))
+           (t ""))))
+       ((memq 'meta mods)
+        (if (characterp basic)
+            (concat "\e" (string (if (memq 'shift mods) (upcase basic) basic)))
+          ""))
+       ;; shift on a plain char is already reflected in the char itself
        ((characterp k) (string k))
        ((characterp basic) (string basic))
-       (t ""))))
-   ((symbolp k)
-    (pcase k
-      ('return "\r") ('newline "\n") ('tab "\t") ('backtab "\e[Z")
-      ('backspace (string 127)) ('delete "\e[3~") ('escape "\e")
-      ('up "\e[A") ('down "\e[B") ('right "\e[C") ('left "\e[D")
-      ('home "\e[H") ('end "\e[F") ('prior "\e[5~") ('next "\e[6~")
-      ('insert "\e[2~") (_ "")))
-   (t "")))
+       (t "")))
+     ;; ── special keys ──
+     ((symbolp basic)
+      (pcase basic
+        ;; S-tab: terminals send CSI Z (backtab), regardless of other mods
+        ((or 'tab 'backtab)
+         (cond ((eq basic 'backtab) "\e[Z")
+               ((memq 'shift mods) "\e[Z")
+               ((memq 'control mods) "\t")   ; C-tab → plain tab is safest
+               ((memq 'meta mods) "\e\t")
+               (t "\t")))
+        ('return (cond ((memq 'shift mods) "\e[13;2u")  ; kitty-style S-CR
+                       ((memq 'meta mods) "\e\r")
+                       (t "\r")))
+        ('newline "\n")
+        ('escape "\e")
+        ('backspace (cond ((memq 'control mods) (string 8))
+                          ((memq 'meta mods) (concat "\e" (string 127)))
+                          (t (string 127))))
+        ;; cursor keys: plain → CSI X;  modified → CSI 1;<m>X
+        ((or 'up 'down 'right 'left 'home 'end)
+         (let ((ch (pcase basic
+                     ('up "A") ('down "B") ('right "C") ('left "D")
+                     ('home "H") ('end "F"))))
+           (if (= mc 1) (concat "\e[" ch)
+             (format "\e[1;%d%s" mc ch))))
+        ;; tilde keys: plain → CSI n~;  modified → CSI n;<m>~
+        ((or 'insert 'delete 'prior 'next)
+         (let ((n (pcase basic ('insert 2) ('delete 3) ('prior 5) ('next 6))))
+           (if (= mc 1) (format "\e[%d~" n)
+             (format "\e[%d;%d~" n mc))))
+        ;; function keys F1-F12 (plain + modified)
+        ((or 'f1 'f2 'f3 'f4)
+         (let ((ch (pcase basic ('f1 "P") ('f2 "Q") ('f3 "R") ('f4 "S"))))
+           (if (= mc 1) (concat "\eO" ch)
+             (format "\e[1;%d%s" mc ch))))
+        ((or 'f5 'f6 'f7 'f8 'f9 'f10 'f11 'f12)
+         (let ((n (pcase basic ('f5 15) ('f6 17) ('f7 18) ('f8 19)
+                    ('f9 20) ('f10 21) ('f11 23) ('f12 24))))
+           (if (= mc 1) (format "\e[%d~" n)
+             (format "\e[%d;%d~" n mc))))
+        (_ "")))
+     (t ""))))
 
 (defun agentty-grid--send-key ()
   (interactive)
