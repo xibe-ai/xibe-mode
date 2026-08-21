@@ -19,6 +19,72 @@
   "When non-nil, use a compact agentty modeline in editor buffers."
   :type 'boolean :group 'agentty)
 
+(defcustom agentty-block-cursor t
+  "When non-nil, use a solid block cursor (the Zed/terminal look)."
+  :type 'boolean :group 'agentty)
+
+;;;; tabs (Zed look) -----------------------------------------------------------
+
+(defun agentty-theme--shade (hex delta)
+  "Lighten (+) or darken (-) HEX color by DELTA (0-100 scale-ish)."
+  (if (and (stringp hex) (string-prefix-p "#" hex) (= (length hex) 7))
+      (apply #'format "#%02x%02x%02x"
+             (mapcar (lambda (i)
+                       (let ((c (string-to-number
+                                 (substring hex (1+ (* i 2)) (+ 3 (* i 2))) 16)))
+                         (min 255 (max 0 (+ c (* delta 2))))))
+                     '(0 1 2)))
+    hex))
+
+
+(defun agentty-theme--tab-name (buffer &optional _bufs)
+  "Tab label: \" ● name \" when modified, padded for breathing room."
+  (let ((name (buffer-name buffer)))
+    (concat " "
+            (if (and (buffer-file-name buffer)
+                     (buffer-modified-p buffer))
+                "● " "")
+            name " ")))
+
+(defun agentty-theme--style-tabs ()
+  "Restyle tab-line into flat, quiet, Zed-like tabs.
+Derives colors from the CURRENT theme so it works on any palette:
+active tab = editor background (reads as part of the buffer);
+inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
+  (let* ((bg      (face-attribute 'default :background nil t))
+         (fg      (face-attribute 'default :foreground nil t))
+         (dim     (face-attribute 'shadow  :foreground nil t))
+         (strip   (if (eq (frame-parameter nil 'background-mode) 'light)
+                      "#00000012" "#ffffff0c"))) ; translucent-ish fallback
+    (ignore strip)
+    ;; the bar behind the tabs: slightly offset from the editor bg
+    (set-face-attribute 'tab-line nil
+                        :background (agentty-theme--shade bg -6)
+                        :foreground dim
+                        :height 0.95
+                        :box nil :inherit nil)
+    ;; current tab: merges with the editor — the Zed signature
+    (set-face-attribute 'tab-line-tab-current nil
+                        :background bg :foreground fg
+                        :weight 'semibold
+                        :box `(:line-width (6 . 3) :color ,bg))
+    ;; other tabs: quiet, flat
+    (set-face-attribute 'tab-line-tab nil
+                        :background (agentty-theme--shade bg -6)
+                        :foreground dim
+                        :box `(:line-width (6 . 3)
+                               :color ,(agentty-theme--shade bg -6)))
+    (set-face-attribute 'tab-line-tab-inactive nil
+                        :inherit 'tab-line-tab :background 'unspecified)
+    (when (facep 'tab-line-highlight)   ; hover
+      (set-face-attribute 'tab-line-highlight nil
+                          :background (agentty-theme--shade bg 8)
+                          :foreground fg :box nil)))
+  (setq tab-line-close-button-show nil        ; Zed shows × on hover only;
+        tab-line-new-button-show nil          ; Emacs can't — cleaner without
+        tab-line-separator ""
+        tab-line-tab-name-function #'agentty-theme--tab-name))
+
 (defvar agentty-theme--saved nil "Saved settings for restore.")
 
 (defun agentty-theme--branch ()
@@ -66,11 +132,34 @@
   (unless agentty-theme--saved
     (setq agentty-theme--saved
           (list :tab-line global-tab-line-mode
-                :ml (default-value 'mode-line-format))))
+                :ml (default-value 'mode-line-format)
+                :cursor (default-value 'cursor-type))))
   (when (and agentty-tabs (fboundp 'global-tab-line-mode))
-    (global-tab-line-mode 1))
+    (global-tab-line-mode 1)
+    (agentty-theme--style-tabs))
   (when agentty-minimal-modeline
-    (setq-default mode-line-format (agentty-theme--mode-line))))
+    (setq-default mode-line-format (agentty-theme--mode-line)))
+  ;; Solid block cursor, steady (no blink) — the Zed/terminal look.
+  (when agentty-block-cursor
+    (setq-default cursor-type 'box)
+    (when (fboundp 'blink-cursor-mode) (blink-cursor-mode -1)))
+  ;; ── quiet chrome ──
+  ;; window dividers: hairline, not the chunky default scroll-bar gap
+  (when (fboundp 'window-divider-mode)
+    (setq window-divider-default-places t
+          window-divider-default-bottom-width 1
+          window-divider-default-right-width 1)
+    (window-divider-mode 1))
+  ;; fringes: slim — code sits closer to the edge, like Zed's gutter
+  (when (fboundp 'fringe-mode) (fringe-mode '(6 . 6)))
+  ;; region: keep the theme's color but never override glyph faces
+  (set-face-attribute 'region nil :extend t)
+  ;; selected/unselected window contrast: dim the inactive modeline
+  (set-face-attribute 'mode-line-inactive nil :box nil)
+  (ignore-errors (set-face-attribute 'mode-line nil :box nil))
+  ;; smooth sub-line scrolling everywhere it exists
+  (when (fboundp 'pixel-scroll-precision-mode)
+    (pixel-scroll-precision-mode 1)))
 
 (defun agentty-theme-restore ()
   "Undo agentty cosmetic tweaks."
@@ -78,6 +167,7 @@
     (when (fboundp 'global-tab-line-mode)
       (global-tab-line-mode (if (plist-get agentty-theme--saved :tab-line) 1 -1)))
     (setq-default mode-line-format (plist-get agentty-theme--saved :ml))
+    (setq-default cursor-type (or (plist-get agentty-theme--saved :cursor) t))
     (setq agentty-theme--saved nil)))
 
 (provide 'agentty-theme)
