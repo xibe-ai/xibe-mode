@@ -2,23 +2,22 @@
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
-;; A terminal for the agentty dock that speaks agentty's BINARY GRID FRAMES
-;; instead of ANSI.  All the hot work lives in the C module (agentty-grid.so):
-;; frame decoding, the screen model, a 10000-row scrollback ring, and rendering
-;; a viewport into one prebuilt string with face spans.
+;; A terminal for the agentty dock, built like `ansi-term' but speaking
+;; agentty's BINARY GRID FRAMES instead of ANSI.  All the terminal work lives
+;; in the C module (agentty-grid.so): frame decoding, the screen model, a
+;; 10000-row scrollback ring, and rendering rows into text + face spans.
 ;;
-;; This file only:
-;;   • owns the process (make-process, pty, binary coding)
-;;   • hands bytes to the C core
-;;   • asks it for the visible rows and inserts them
-;;   • forwards keys
+;; This file is a thin host, and it does exactly what ansi-term does:
 ;;
-;; Rendering a whole viewport in C is what makes scrolling smooth: Lisp does a
-;; single `insert' plus a few `add-face-text-property' calls per repaint, rather
-;; than walking cells inside the process filter and starving the event loop.
+;;   • scrollback is APPEND-ONLY text — once a row scrolls off the screen it is
+;;     written to the buffer once and never touched again;
+;;   • the SCREEN (the last N lines) is re-rendered whole on each repaint —
+;;     N is small, so a plain delete+insert of that region is cheap and lands
+;;     in one redisplay, which is why it does not flicker.
 ;;
-;; The buffer holds SCROLLBACK + SCREEN, so Emacs's own scrolling, isearch,
-;; yank and scrollbar work on real text.
+;; No per-row diffing, no character-level patching, no scroll bookkeeping.
+;; The buffer holds SCROLLBACK + SCREEN as real text, so Emacs's own scrolling,
+;; isearch, yank and the scrollbar all work.
 
 ;;; Code:
 
@@ -28,13 +27,10 @@
   "Terminal renderer for the agentty dock."
   :group 'agentty)
 
-(defcustom agentty-grid-timer-delay 0.03
-  "Seconds to coalesce output before repainting (vterm uses 0.1).
-
-Coalesces a burst of output into one repaint.  vterm ships 0.1 (10fps),
-which is smooth but feels laggy for an interactive composer, so we default
-to 0.03 (~30fps).  Raise it toward 0.1 if the display churns, lower it for
-snappier feedback."
+(defcustom agentty-grid-timer-delay 0.02
+  "Seconds to coalesce output before repainting.
+A burst of frames collapses into one repaint.  ansi-term repaints as chunks
+arrive; we coalesce lightly so a flurry of animation frames is one redraw."
   :type 'number :group 'agentty-grid)
 
 ;;;; module --------------------------------------------------------------------
@@ -61,12 +57,9 @@ snappier feedback."
 (declare-function agentty-grid--free "agentty-grid.so")
 (declare-function agentty-grid--feed "agentty-grid.so")
 (declare-function agentty-grid--resize "agentty-grid.so")
-(declare-function agentty-grid--total-rows "agentty-grid.so")
 (declare-function agentty-grid--scroll-len "agentty-grid.so")
 (declare-function agentty-grid--screen-rows "agentty-grid.so")
 (declare-function agentty-grid--evicted "agentty-grid.so")
-(declare-function agentty-grid--dirty-rows "agentty-grid.so")
-(declare-function agentty-grid--take-scrolled "agentty-grid.so")
 (declare-function agentty-grid--render "agentty-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
@@ -76,8 +69,8 @@ snappier feedback."
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
 (defvar-local agentty-grid--pending nil "Coalesced-repaint timer.")
-(defvar-local agentty-grid--sb-evicted 0
-  "Value of the C ring's evicted counter at the last repaint.")
+(defvar-local agentty-grid--follow nil
+  "Optional function called with an OSC 5379 payload string.")
 
 ;;;; faces ---------------------------------------------------------------------
 
@@ -122,48 +115,43 @@ snappier feedback."
           (puthash key f agentty-grid--face-cache)
           f))))
 
+(defun agentty-grid--apply-spans (base spans)
+  "Apply flat SPANS [beg end fg bg attrs ...] as faces at buffer offset BASE."
+  (let ((i 0) (n (length spans)))
+    (while (< i n)
+      (put-text-property (+ base (aref spans i))
+                         (+ base (aref spans (1+ i)))
+                         'face
+                         (agentty-grid--face (aref spans (+ i 2))
+                                             (aref spans (+ i 3))
+                                             (aref spans (+ i 4))))
+      (setq i (+ i 5)))))
+
 ;;;; rendering -----------------------------------------------------------------
 ;;
-;; The buffer mirrors the C terminal's rows (scrollback + screen).  We rebuild
-;; it from row 0 whenever the total changes or the screen is dirty; C hands us
-;; the text in one piece, so this is a single insert regardless of size.
+;; The buffer mirrors SCROLLBACK (append-only) + SCREEN (rewritten whole).
+;; A marker sits at the boundary.  Each repaint:
+;;   1. appends any scrollback rows that appeared since last time;
+;;   2. deletes the old screen region and inserts a freshly rendered one.
 
 (defvar-local agentty-grid--sb-drawn 0
   "Scrollback rows already written to the buffer.")
+(defvar-local agentty-grid--sb-evicted 0
+  "Value of the C ring's evicted counter at the last repaint.")
 (defvar-local agentty-grid--screen-beg nil
-  "Marker at the first character of the SCREEN region (after scrollback).")
+  "Marker at the first character of the SCREEN region.")
 
-(defun agentty-grid--apply-spans (base spans)
-  "Apply flat SPANS [beg end fg bg attrs ...] at BASE.
-
-Only writes a span whose face is not already in place.  Setting a text
-property is a BUFFER MODIFICATION: it invalidates the glyph matrix for that
-range and makes redisplay repaint it.  Re-stating every span of a row on
-every frame therefore repainted ~3x more text than actually changed, which
-is what blinked.  `put-text-property' (a plain set) is also cheaper than
-`add-face-text-property', which reads, merges and writes."
-  (let ((i 0) (n (length spans)))
-    (while (< i n)
-      (let* ((b (+ base (aref spans i)))
-             (e (+ base (aref spans (1+ i))))
-             (face (agentty-grid--face (aref spans (+ i 2))
-                                       (aref spans (+ i 3))
-                                       (aref spans (+ i 4)))))
-        ;; Skip when the whole span already carries exactly this face.
-        (unless (and (eq (get-text-property b 'face) face)
-                     (eq (next-single-property-change b 'face nil e) e))
-          (put-text-property b e 'face face)))
-      (setq i (+ i 5)))))
+(defun agentty-grid--insert-rows (from count)
+  "Insert scrollback rows [FROM, FROM+COUNT) at point with faces."
+  (let ((snap (agentty-grid--render agentty-grid--term from count)))
+    (when snap
+      (let ((beg (point)))
+        (insert (aref snap 0) "\n")
+        (agentty-grid--apply-spans beg (aref snap 1))))))
 
 (defun agentty-grid--repaint ()
-  "Update the buffer from the C terminal, touching only what changed.
-
-Scrollback is IMMUTABLE: once a row scrolls off the screen it never changes,
-so it is written to the buffer once and left alone.  Only the SCREEN region
-(the last `screen-rows' lines) is rewritten each frame.  Rebuilding the whole
-buffer every frame — which is what this used to do — meant erasing and
-re-inserting the entire conversation ~60x a second: that is what flickered and
-starved the event loop so scrolling could not move."
+  "Redraw the buffer from the C terminal like ansi-term: append new
+scrollback, then replace the whole screen region."
   (when agentty-grid--term
     (let* ((term  agentty-grid--term)
            (sb    (agentty-grid--scroll-len term))
@@ -171,113 +159,49 @@ starved the event loop so scrolling could not move."
            (evicted (agentty-grid--evicted term))
            (inhibit-read-only t)
            (inhibit-modification-hooks t)
-           (views (mapcar (lambda (w) (list w (window-start w) (window-point w)
-                                            (agentty-grid--at-tail-p w)))
+           (views (mapcar (lambda (w)
+                            (list w (window-start w) (window-point w)
+                                  (agentty-grid--at-tail-p w)))
                           (get-buffer-window-list (current-buffer) nil t))))
-      ;; Bind `inhibit-redisplay' around the buffer mutation, as vterm does in
-      ;; vterm--delayed-redraw: a frame must land in ONE redisplay, not be
-      ;; observed half-written.  Combined with the 0.1s coalescing above this
-      ;; is the shape vterm uses.
+      ;; A frame must land in ONE redisplay — mutate under `inhibit-redisplay',
+      ;; exactly as vterm/ansi-term arrange, so nothing is observed half-drawn.
       (let ((inhibit-redisplay t))
-        ;; The ring dropped rows off the front: our buffer prefix no longer
-        ;; corresponds to it, so start over.  Only happens past 10000 rows.
+        ;; The ring dropped rows off the front (past 10000): our prefix no
+        ;; longer corresponds to it, so rebuild from scratch.
         (when (> evicted agentty-grid--sb-evicted)
           (setq agentty-grid--sb-evicted evicted
                 agentty-grid--sb-drawn 0
                 agentty-grid--screen-beg nil)
           (erase-buffer))
-        ;; 1. Rows that scrolled off.  Their text is ALREADY in the buffer --
-        ;;    a scroll only shifts content up -- so we just advance the screen
-        ;;    marker past them and they become scrollback in place.  Inserting
-        ;;    them (and then rewriting the screen) is what blinked whenever a
-        ;;    row went into scrollback.
-        (let ((scrolled (agentty-grid--take-scrolled term)))
-          (when (and (> scrolled 0) agentty-grid--screen-beg)
-            (goto-char (marker-position agentty-grid--screen-beg))
-            (forward-line scrolled)
-            (set-marker agentty-grid--screen-beg (point))
-            (setq agentty-grid--sb-drawn sb)))
-        ;; Any scrollback we still have not written (first paint, or a rebuild)
-        ;; is appended once.
+        ;; 1. New scrollback rows: append once, then advance the boundary.
         (when (> sb agentty-grid--sb-drawn)
-          (let* ((from agentty-grid--sb-drawn)
-                 (snap (agentty-grid--render term from (- sb from))))
-            (when snap
-              (goto-char (if agentty-grid--screen-beg
-                             (marker-position agentty-grid--screen-beg)
-                           (point-max)))
-              (let ((beg (point)))
-                (insert (aref snap 0) "\n")
-                (agentty-grid--apply-spans beg (aref snap 1)))))
-          (setq agentty-grid--sb-drawn sb))
-        ;; 2. Screen: rewrite ONLY the rows C says changed.  Replacing the
-        ;;    whole screen region every frame made Emacs redisplay repaint all
-        ;;    of it -- that is the blink.  `dirty' is t on a structural change
-        ;;    (resize/clear/scroll), else a vector of row indices.
-        (let ((dirty (agentty-grid--dirty-rows term)))
-          (unless agentty-grid--screen-beg
-            (setq agentty-grid--screen-beg (copy-marker (point-max) nil))
-            (setq dirty t))
-          ;; ensure the screen region exists and is srows lines
-          (let ((beg (marker-position agentty-grid--screen-beg)))
-            (when (eq dirty t)
-              (let ((snap (agentty-grid--render term sb srows)))
-                (when snap
-                  (delete-region beg (point-max))
-                  (goto-char beg)
-                  (set-marker agentty-grid--screen-beg beg)
-                  (insert (aref snap 0))
-                  (agentty-grid--apply-spans beg (aref snap 1)))))
-            (when (and (vectorp dirty) (> (length dirty) 0))
-              (cl-loop for y across dirty do
-                       (let ((snap (agentty-grid--render term (+ sb y) 1)))
-                         (when snap
-                           (goto-char beg)
-                           (when (zerop (forward-line y))
-                             (let* ((bol (point))
-                                    (eol (line-end-position))
-                                    (new (aref snap 0))
-                                    (old (buffer-substring-no-properties bol eol)))
-                               ;; Replace the line's text ONLY where it differs.
-                               ;; delete-region+insert destroys and recreates the
-                               ;; line, invalidating Emacs's glyph matrix for it
-                               ;; and forcing a repaint -- with streaming that is
-                               ;; constant line churn, i.e. the blink.  A
-                               ;; character-level replace touches just the run
-                               ;; that changed and leaves the rest untouched.
-                               (unless (string= old new)
-                                 (if (= (length old) (length new))
-                                     (let ((n (length new)) (i 0))
-                                       ;; skip common prefix / suffix
-                                       (while (and (< i n) (eq (aref old i) (aref new i)))
-                                         (setq i (1+ i)))
-                                       (let ((j n))
-                                         (while (and (> j i)
-                                                     (eq (aref old (1- j)) (aref new (1- j))))
-                                           (setq j (1- j)))
-                                         (when (< i j)
-                                           (goto-char (+ bol i))
-                                           (delete-region (+ bol i) (+ bol j))
-                                           (insert (substring new i j)))))
-                                   (delete-region bol eol)
-                                   (goto-char bol)
-                                   (insert new)))
-                               (agentty-grid--apply-spans bol (aref snap 1)))))))))))
-      ;; Restore views outside inhibit-redisplay (window positioning needs it).
-      ;; Crucially, only MOVE a window that is actually in the wrong place.
-      ;; Re-running set-window-start/point every frame re-scrolls the window
-      ;; underneath the user: after scrolling up a little the tail is still on
-      ;; screen, so the tail branch fired on every frame and yanked the view
-      ;; back down -- that is the blink-while-scrolled.
+          (goto-char (if agentty-grid--screen-beg
+                         (marker-position agentty-grid--screen-beg)
+                       (point-max)))
+          (agentty-grid--insert-rows agentty-grid--sb-drawn
+                                     (- sb agentty-grid--sb-drawn))
+          (setq agentty-grid--sb-drawn sb)
+          (when agentty-grid--screen-beg
+            (set-marker agentty-grid--screen-beg (point))))
+        ;; 2. Screen: delete the old region and insert a fresh one.
+        (unless agentty-grid--screen-beg
+          (setq agentty-grid--screen-beg (copy-marker (point-max) nil)))
+        (let ((beg (marker-position agentty-grid--screen-beg))
+              (snap (agentty-grid--render term sb srows)))
+          (delete-region beg (point-max))
+          (goto-char beg)
+          (set-marker agentty-grid--screen-beg beg)
+          (when snap
+            (insert (aref snap 0))
+            (agentty-grid--apply-spans beg (aref snap 1)))))
+      ;; Restore views outside `inhibit-redisplay'.  Only move a window that is
+      ;; actually in the wrong place — re-running set-window-start every frame
+      ;; would yank the view back down while the user scrolls.
       (dolist (v views)
         (let ((win (nth 0 v)) (start (nth 1 v)) (pt (nth 2 v)) (tail (nth 3 v)))
           (when (window-live-p win)
             (if tail
-                (let* ((h (window-body-height win))
-                       (want (save-excursion
-                               (goto-char (point-max))
-                               (forward-line (- (1- h)))
-                               (point))))
+                (let ((want (agentty-grid--tail-start win)))
                   (unless (eq (window-start win) want)
                     (set-window-start win want t))
                   (unless (eq (window-point win) (point-max))
@@ -286,17 +210,18 @@ starved the event loop so scrolling could not move."
                 (set-window-start win (min start (point-max)) t)
                 (set-window-point win (min pt (point-max)))))))))))
 
+(defun agentty-grid--tail-start (win)
+  "Buffer position a tail-following WIN should start at."
+  (save-excursion
+    (goto-char (point-max))
+    (forward-line (- (1- (window-body-height win))))
+    (point)))
+
 (defun agentty-grid--at-tail-p (win)
-  "Non-nil if WIN is parked exactly at the bottom of the buffer.
-Strict on purpose: if the user scrolled up even a little we must NOT treat
-them as following, or every frame would snap the view back to the bottom.
-We compare against the window-start a tail-following window would have."
-  (let* ((h (window-body-height win))
-         (want (save-excursion
-                 (goto-char (point-max))
-                 (forward-line (- (1- h)))
-                 (point))))
-    (>= (window-start win) want)))
+  "Non-nil if WIN is parked at (or below) the bottom of the buffer.
+Strict: if the user scrolled up we must NOT treat them as following, or the
+view would snap back to the bottom on every frame."
+  (>= (window-start win) (agentty-grid--tail-start win)))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -309,12 +234,29 @@ We compare against the window-start a tail-following window would have."
             (when agentty-grid--term
               (when (string-match-p "\e\\[6n" bytes)
                 (process-send-string proc "\e[1;1R"))
+              (agentty-grid--maybe-follow bytes)
               (when (agentty-grid--feed agentty-grid--term bytes)
                 (unless agentty-grid--pending
                   (setq agentty-grid--pending
                         (run-with-timer agentty-grid-timer-delay nil
                                         #'agentty-grid--flush buf)))))
           (error (message "agentty-grid filter: %S" err)))))))
+
+(defvar-local agentty-grid--osc-acc ""
+  "Accumulator for an OSC 5379 payload split across chunks.")
+
+(defun agentty-grid--maybe-follow (bytes)
+  "Extract OSC 5379 payloads (ESC ] 5379 ; ... ST) and hand to the callback."
+  (when agentty-grid--follow
+    (setq agentty-grid--osc-acc (concat agentty-grid--osc-acc bytes))
+    (let ((s agentty-grid--osc-acc))
+      (while (string-match "\e]5379;\\(\\(?:[^\a\e]\\|\e[^\\\\]\\)*\\)\\(\a\\|\e\\\\\\)" s)
+        (let ((payload (match-string 1 s)))
+          (ignore-errors (funcall agentty-grid--follow payload)))
+        (setq s (substring s (match-end 0))))
+      ;; keep only a possibly-unfinished trailing OSC
+      (setq agentty-grid--osc-acc
+            (if (string-match "\e]5379;" s) (substring s (match-beginning 0)) "")))))
 
 (defun agentty-grid--flush (buf)
   (when (buffer-live-p buf)
@@ -414,13 +356,6 @@ We compare against the window-start a tail-following window would have."
               show-trailing-whitespace nil
               cursor-type nil            ; agentty draws its own caret cell
               global-hl-line-mode nil)
-  ;; NOTE: we deliberately do NOT face-remap `default'.  Remapping the default
-  ;; BACKGROUND makes the window's fill differ from the frame's, which defeats
-  ;; Emacs's fast scrolling path -- the window is repainted wholesale on every
-  ;; scroll, which is exactly the "why does it blink when I scroll, a normal
-  ;; buffer doesn't" symptom.  agentty already paints its own colours per cell;
-  ;; it does not need us to tint the canvas.
-
   ;; Scroll like a terminal: never recenter (that repaints the whole window),
   ;; and do not chase point horizontally.
   (setq-local scroll-conservatively 101
