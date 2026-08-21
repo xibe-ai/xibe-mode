@@ -167,8 +167,10 @@ deleting trailing lines — never a wholesale erase (which flickers)."
   (unless agentty-grid--live-start
     (let ((inhibit-read-only t) (inhibit-modification-hooks t))
       (goto-char (point-max))
-      (setq agentty-grid--live-start (copy-marker (point) nil))
-      (set-marker-insertion-type agentty-grid--live-start nil)))
+      ;; insertion-type nil: normal screen writes at the marker must NOT drag
+      ;; it.  agentty-grid--append-scrollback advances it explicitly after
+      ;; inserting history (term.el's home marker moving down).
+      (setq agentty-grid--live-start (copy-marker (point) nil))))
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
          (base (marker-position agentty-grid--live-start))
@@ -190,7 +192,10 @@ deleting trailing lines — never a wholesale erase (which flickers)."
           (delete-region (point) (point-max))))))))
 
 (defun agentty-grid--append-scrollback (scroll)
-  "Append committed SCROLL rows ([TEXT RUNS] pairs) before the live marker."
+  "Insert committed SCROLL rows as history, just above the home marker.
+Each entry is [TEXT RUNS].  After inserting we advance the home marker past
+them, so they become scrollback and the marker still points at screen row 0 —
+exactly term.el's `term-home-marker' moving down as rows scroll off."
   (when (and agentty-grid--live-start (> (length scroll) 0))
     (let ((inhibit-read-only t) (inhibit-modification-hooks t))
       (save-excursion
@@ -200,14 +205,16 @@ deleting trailing lines — never a wholesale erase (which flickers)."
                        (runs (aref pair 1))
                        (bol (point)))
                    (insert text "\n")
-                   (agentty-grid--apply-runs bol (1- (point)) runs)))))))
+                   (agentty-grid--apply-runs bol (1- (point)) runs)))
+        ;; history now sits before point; the screen starts here
+        (set-marker agentty-grid--live-start (point))))))
 
-(defun agentty-grid--window-at-tail-p (win)
-  "Non-nil if WIN is parked at (or very near) the end of the buffer.
-Used to decide whether to auto-follow new output: a terminal only scrolls with
-the tail when you haven't scrolled back to read history."
-  (let ((end (window-end win t)))
-    (or (null end) (>= end (- (point-max) 2)))))
+(defun agentty-grid--window-on-screen-p (win)
+  "Non-nil if WIN is showing the SCREEN rather than scrolled up into history.
+A terminal only auto-follows new output when you're at the screen; if you've
+scrolled back to read scrollback, your view is left alone."
+  (or (null agentty-grid--live-start)
+      (>= (window-start win) (marker-position agentty-grid--live-start))))
 
 (defun agentty-grid--paint (snap)
   "Apply one incremental SNAPSHOT to the current buffer without flicker.
@@ -221,8 +228,11 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
          (scroll (aref snap 7))
          (inhibit-read-only t)
          (inhibit-modification-hooks t)
-         ;; Windows showing this buffer (we pin them to the screen top below).
-         (following (get-buffer-window-list (current-buffer) nil t)))
+         ;; Windows currently showing the SCREEN (not scrolled up into
+         ;; history).  Sampled BEFORE painting, since painting moves markers.
+         (following (cl-remove-if-not
+                     #'agentty-grid--window-on-screen-p
+                     (get-buffer-window-list (current-buffer) nil t))))
     (setq agentty-grid--cols cols agentty-grid--rows rows)
     ;; 1. Committed rows join the frozen prefix (above the marker).
     (agentty-grid--append-scrollback scroll)
@@ -257,13 +267,20 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       ;;    Emacs cursor on an empty line and made its last row appear to erase.
       (setq cursor-type nil)
       (ignore crow ccol cvis))
-    ;; The live region is exactly ONE SCREEN (a fixed term_h viewport that
-    ;; agentty redraws in place), so pin every window to its top.  Scrolling
-    ;; back through older turns is agentty's own job — it re-renders the
-    ;; viewport as you scroll inside it, like any full-screen TUI.
-    (dolist (win following)
-      (when (window-live-p win)
-        (set-window-start win (point-min) t)))))
+    ;; ── SCROLLBACK (term.el's home-marker model) ──
+    ;; The buffer is SCROLLBACK + SCREEN, contiguous.  Everything before
+    ;; `agentty-grid--live-start' (the home marker) is history that scrolled off
+    ;; the top; the screen is the live region from the marker to point-max.
+    ;; Rows that scroll off arrive as Commit frames and are inserted before the
+    ;; marker, so history grows in the buffer and Emacs gives us native
+    ;; scrollback + a real scrollbar for free.
+    ;;
+    ;; Follow the screen only for windows already showing it; if the user has
+    ;; scrolled up into history, leave their view alone (like every terminal).
+    (let ((home (marker-position agentty-grid--live-start)))
+      (dolist (win following)
+        (when (window-live-p win)
+          (set-window-start win home t))))))
 
 (defvar agentty-grid--trace nil
   "When non-nil, append a diagnostic line per paint to this file path.")
