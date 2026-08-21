@@ -65,6 +65,13 @@ typedef struct {
     Cell    *grid;           /* cols*rows, row-major */
     int      cur_row, cur_col, cur_vis;
 
+    /* The STABLE viewport the host set (window body size, via F_new/F_resize).
+     * agentty's grid frames report a fluctuating content_height (it uses a tall
+     * inline canvas), so we clamp the reported live-region height to this to
+     * stop the host's live region thrashing between sizes (which blanked and
+     * dropped rows). */
+    int      view_rows, view_cols;
+
     /* Per-row damage: dirty[y]!=0 means row y changed since last poll drain.
      * The Elisp painter rewrites only these rows -> no full-buffer resplat.
      * full_repaint forces every row (first frame / resize / clear). */
@@ -189,10 +196,19 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
         return;
     }
 
-    /* Resize / Full / Diff all (re)establish dimensions. */
-    if (type == 2 /*RESIZE*/ || cols != s->cols || rows != s->rows) {
-        if (cols >= 1 && rows >= 1 && (cols != s->cols || rows != s->rows))
-            grid_alloc(s, cols, rows);
+    /* Resize / Full / Diff all (re)establish dimensions.  Only reshape when the
+     * WIDTH changes or the grid must GROW to hold this frame's rows.  agentty
+     * alternates tall-canvas frames with short viewport frames; if we shrank
+     * the grid on a short frame we'd realloc+CLEAR it and lose rows a later
+     * frame doesn't re-send.  Keep the grid at least view_rows tall. */
+    if (type == 2 /*RESIZE*/ || cols != s->cols || rows > s->rows) {
+        if (cols >= 1 && rows >= 1) {
+            int keep_rows = rows;
+            if (s->view_rows > keep_rows) keep_rows = s->view_rows;
+            if (keep_rows < s->rows) keep_rows = s->rows;   /* never shrink */
+            if (cols != s->cols || keep_rows != s->rows)
+                grid_alloc(s, cols, keep_rows);
+        }
         if (type == 2) { s->full_repaint = 1; return; }
     }
     if (type == 4 /*CLEAR*/) {
@@ -438,7 +454,10 @@ static emacs_value F_send(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     return Qt;
 }
 
-/* (agentty-grid--resize HANDLE COLS ROWS) */
+/* (agentty-grid--resize HANDLE COLS ROWS) -- update the stable viewport size.
+ * For a decoder session (fd=-1) Emacs does the real pty resize via
+ * set-process-window-size; here we just record the new view dims so
+ * poll_snapshot reports a stable live-region height. */
 static emacs_value F_resize(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
                             void *data) {
     (void)nargs; (void)data;
@@ -447,9 +466,13 @@ static emacs_value F_resize(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     int cols = (int)extract_int(e, args[1]);
     int rows = (int)extract_int(e, args[2]);
     if (cols < 1 || rows < 1) return Qnil;
-    struct winsize ws = { (unsigned short)rows, (unsigned short)cols, 0, 0 };
-    ioctl(s->fd, TIOCSWINSZ, &ws);
-    kill(s->pid, SIGWINCH);
+    s->view_cols = cols;
+    s->view_rows = rows;
+    if (s->fd >= 0 && s->pid > 0) {   /* legacy pty-owning path */
+        struct winsize ws = { (unsigned short)rows, (unsigned short)cols, 0, 0 };
+        ioctl(s->fd, TIOCSWINSZ, &ws);
+        kill(s->pid, SIGWINCH);
+    }
     return Qt;
 }
 
@@ -572,9 +595,13 @@ static emacs_value poll_snapshot(emacs_env *e, Session *s) {
     }
 
     /* --- live dirty rows (each an [ROWNUM TEXT RUNS] triple) --- */
-    emacs_value *rowvals = malloc(sizeof(emacs_value) * (size_t)s->rows);
+    /* Emit only within the stable viewport; agentty's tall-canvas frames
+     * (rows up to 500) would otherwise flood the host with rows it can't
+     * show and that thrash the live region. */
+    int emit_rows = (s->view_rows > 0 && s->view_rows < s->rows) ? s->view_rows : s->rows;
+    emacs_value *rowvals = malloc(sizeof(emacs_value) * (size_t)emit_rows);
     int nrows = 0;
-    for (int y = 0; y < s->rows; ++y) {
+    for (int y = 0; y < emit_rows; ++y) {
         if (!full && !(s->dirty && s->dirty[y])) continue;
         emacs_value text, rns;
         render_row(e, s, s->grid + (size_t)y * s->cols, rowbuf, &text, &rns);
@@ -587,18 +614,12 @@ static emacs_value poll_snapshot(emacs_env *e, Session *s) {
     if (s->dirty) memset(s->dirty, 0, (size_t)s->rows);
     s->full_repaint = 0;
 
-    /* Content height: trim trailing blank rows so the live region is exactly as
-     * tall as real content (no black gap below the composer). */
-    int content_rows = 1;
-    for (int y = s->rows - 1; y >= 0; --y) {
-        int blank = 1;
-        for (int x = 0; x < s->cols; ++x) {
-            Cell *c = &s->grid[y * s->cols + x];
-            if (c->style != 0 || c->ch != ' ') { blank = 0; break; }
-        }
-        if (!blank) { content_rows = y + 1; break; }
-    }
-    if (s->cur_row + 1 > content_rows) content_rows = s->cur_row + 1;
+    /* Stable live-region height = the viewport the host set, NOT the frame's
+     * fluctuating content_height (agentty alternates 500-row canvas frames with
+     * small viewport diffs; reporting those directly thrashed the host's live
+     * region and dropped rows).  view_rows is fixed until the next resize. */
+    int content_rows = (s->view_rows > 0) ? s->view_rows : s->rows;
+    if (content_rows > s->rows) content_rows = s->rows;
 
     emacs_value rows_vec = e->funcall(e, e->intern(e, "vector"), nrows, rowvals);
     free(rowvals);
@@ -642,6 +663,8 @@ static emacs_value F_new(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     if (rows < 1) rows = 24;
     Session *s = calloc(1, sizeof(Session));
     grid_alloc(s, cols, rows);
+    s->view_cols = cols;      /* stable viewport = window body size */
+    s->view_rows = rows;
     s->cur_vis = 1;
     s->alive   = 1;
     s->fd      = -1;      /* no pty; Emacs owns the process */
