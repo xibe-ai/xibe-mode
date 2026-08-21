@@ -275,8 +275,21 @@ static void feed_bytes(Term *t, const unsigned char *buf, size_t len) {
             /* a run of printable UTF-8 up to the next control/ESC */
             size_t j = i;
             while (j < t->acc_len && t->acc[j] >= 0x20 && t->acc[j] != 0x7f) ++j;
-            run_append(t, (const char *)t->acc + i, j - i);
-            i = j;
+            /* If the run reaches end-of-buffer it may stop mid-UTF-8; back off
+             * to the last complete codepoint and keep the partial bytes in acc
+             * for the next chunk, so we never emit a truncated character. */
+            if (j == t->acc_len && j > i) {
+                size_t k = j;
+                while (k > i && (t->acc[k-1] & 0xC0) == 0x80) --k; /* skip cont. */
+                if (k > i) {
+                    unsigned char lead = t->acc[k-1];
+                    int need = (lead < 0x80) ? 1 : (lead < 0xE0) ? 2
+                             : (lead < 0xF0) ? 3 : 4;
+                    if ((size_t)(j - (k-1)) < (size_t)need) j = k - 1; /* incomplete */
+                }
+            }
+            if (j > i) { run_append(t, (const char *)t->acc + i, j - i); i = j; }
+            else break;                              /* only a partial char: wait */
         }
     }
     flush_run(t);
