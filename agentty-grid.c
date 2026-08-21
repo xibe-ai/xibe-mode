@@ -73,6 +73,15 @@ typedef struct {
 
     StyleEntry styles[MAX_STYLES];
 
+    /* Scrollback: rows the app committed to history (COMMIT frames).  We store
+     * each committed row as a copy of its Cells; poll() drains newly-committed
+     * rows to the host, which appends them ABOVE the live viewport.  Styles are
+     * global (style_id -> styles[]) so committed rows resolve at drain time. */
+    Cell   *scroll;          /* scroll_len * cols cells, row-major */
+    int     scroll_len;      /* committed rows held */
+    int     scroll_cap;      /* capacity in rows */
+    int     scroll_drained;  /* rows already handed to the host */
+
     /* incoming byte accumulator (frames can split across reads) */
     unsigned char *inbuf;
     size_t   inlen, incap;
@@ -97,6 +106,7 @@ static Session *session_get(int h) {
 static void grid_alloc(Session *s, int cols, int rows) {
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
+    int cols_changed = (cols != s->cols);
     Cell *g = calloc((size_t)cols * rows, sizeof(Cell));
     for (int i = 0; i < cols * rows; ++i) g[i].ch = ' ';
     free(s->grid);
@@ -106,11 +116,48 @@ static void grid_alloc(Session *s, int cols, int rows) {
     s->cols = cols;
     s->rows = rows;
     s->full_repaint = 1;     /* new geometry -> host must repaint all rows */
+    /* Scrollback rows are stored at the OLD column stride; a width change makes
+     * the undrained ones unreadable.  Already-drained rows live in the host
+     * buffer, so just drop the pending tail (reset the store). */
+    if (cols_changed) {
+        s->scroll_len = 0;
+        s->scroll_drained = 0;
+    }
 }
 
 /* Mark row y dirty (bounds-checked). */
 static void mark_dirty(Session *s, int y) {
     if (s->dirty && y >= 0 && y < s->rows) s->dirty[y] = 1;
+}
+
+/* COMMIT: the top n rows scrolled into history.  Copy them into the scrollback
+ * store, then shift the live grid up by n and blank the exposed tail. */
+static void commit_scrollback(Session *s, int n) {
+    if (n <= 0) return;
+    if (n > s->rows) n = s->rows;
+    /* grow the scrollback store to hold n more rows */
+    if (s->scroll_len + n > s->scroll_cap) {
+        int nc = s->scroll_cap ? s->scroll_cap * 2 : 256;
+        while (nc < s->scroll_len + n) nc *= 2;
+        Cell *ns = realloc(s->scroll, (size_t)nc * s->cols * sizeof(Cell));
+        if (!ns) return;                 /* OOM: drop the commit, keep going */
+        s->scroll = ns; s->scroll_cap = nc;
+    }
+    /* append the top n live rows */
+    memcpy(s->scroll + (size_t)s->scroll_len * s->cols,
+           s->grid,
+           (size_t)n * s->cols * sizeof(Cell));
+    s->scroll_len += n;
+    /* shift the live grid up by n rows */
+    int kept = s->rows - n;
+    if (kept > 0)
+        memmove(s->grid, s->grid + (size_t)n * s->cols,
+                (size_t)kept * s->cols * sizeof(Cell));
+    for (int i = kept * s->cols; i < s->rows * s->cols; ++i) {
+        s->grid[i].ch = ' '; s->grid[i].style = 0;
+    }
+    /* every live row shifted -> all dirty; new scrollback awaits drain */
+    s->full_repaint = 1;
 }
 
 /* ------------------------------------------------------------- frame decode */
@@ -133,6 +180,14 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
     uint16_t cols = rd16(&r);
     uint16_t rows = rd16(&r);
     uint16_t base = rd16(&r);
+
+    /* COMMIT: `rows` header carries the count of rows that scrolled into
+     * history.  Handle before the dimension check (the count is not a grid
+     * height).  Copies the top N live rows into scrollback + shifts up. */
+    if (type == 6 /*COMMIT*/) {
+        commit_scrollback(s, (int)rows);
+        return;
+    }
 
     /* Resize / Full / Diff all (re)establish dimensions. */
     if (type == 2 /*RESIZE*/ || cols != s->cols || rows != s->rows) {
@@ -306,7 +361,7 @@ static emacs_value F_spawn(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     struct winsize ws = { (unsigned short)rows, (unsigned short)cols, 0, 0 };
     int master;
     pid_t pid = forkpty(&master, NULL, NULL, &ws);
-    if (pid < 0) { free(program); free(argstr); free(cwd); free(s->grid); free(s->dirty); free(s);
+    if (pid < 0) { free(program); free(argstr); free(cwd); free(s->grid); free(s->dirty); free(s->scroll); free(s);
                    return Qnil; }
     if (pid == 0) {
         /* child */
@@ -329,7 +384,7 @@ static emacs_value F_spawn(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     s->pid = pid; s->fd = master;
 
     int h = session_alloc(s);
-    if (h < 0) { close(master); free(s->grid); free(s->dirty); free(s); return Qnil; }
+    if (h < 0) { close(master); free(s->grid); free(s->dirty); free(s->scroll); free(s); return Qnil; }
     return e->make_integer(e, h);
 }
 
@@ -382,7 +437,7 @@ static emacs_value F_kill(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     if (!s) return Qnil;
     if (s->alive) { kill(s->pid, SIGKILL); waitpid(s->pid, NULL, 0); }
     close(s->fd);
-    free(s->inbuf); free(s->grid); free(s->dirty); free(s);
+    free(s->inbuf); free(s->grid); free(s->dirty); free(s->scroll); free(s);
     g_sessions[h] = NULL;
     return Qt;
 }
@@ -413,6 +468,40 @@ static emacs_value color_to_lisp(emacs_env *e, GColor c) {
     }
 }
 
+/* Render one grid ROW (cells[0..cols)) into an Emacs [TEXT RUNS] pair, where
+ * RUNS are row-local (BEG END FG BG ATTRS).  rowbuf must hold cols*4+4 bytes. */
+static void render_row(emacs_env *e, Session *s, const Cell *cells,
+                       char *rowbuf, emacs_value *out_text, emacs_value *out_runs) {
+    size_t tp = 0;
+    int char_pos = 0, nruns = 0, x = 0;
+    emacs_value runs[4096];
+    while (x < s->cols) {
+        uint16_t st = cells[x].style;
+        int beg = char_pos, rx = x;
+        while (rx < s->cols && cells[rx].style == st) {
+            uint32_t cp = cells[rx].ch;
+            if (cp < 0x80) rowbuf[tp++] = (char)cp;
+            else if (cp < 0x800) { rowbuf[tp++]=(char)(0xC0|(cp>>6)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+            else if (cp < 0x10000){ rowbuf[tp++]=(char)(0xE0|(cp>>12)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+            else { rowbuf[tp++]=(char)(0xF0|(cp>>18)); rowbuf[tp++]=(char)(0x80|((cp>>12)&0x3F)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
+            ++char_pos; ++rx;
+        }
+        int end = char_pos;
+        StyleEntry *se = (st < MAX_STYLES) ? &s->styles[st] : NULL;
+        if (se && se->valid && nruns < 4094) {
+            emacs_value tuple[5] = {
+                e->make_integer(e, beg), e->make_integer(e, end),
+                color_to_lisp(e, se->fg), color_to_lisp(e, se->bg),
+                e->make_integer(e, se->attrs),
+            };
+            runs[nruns++] = e->funcall(e, e->intern(e, "list"), 5, tuple);
+        }
+        x = rx;
+    }
+    *out_text = make_str(e, rowbuf, tp);
+    *out_runs = e->funcall(e, e->intern(e, "vector"), nruns, runs);
+}
+
 static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
                           void *data) {
     (void)nargs; (void)data;
@@ -421,73 +510,55 @@ static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     pty_read(s);
     drain_frames(s);
 
-    /* Which rows to emit: full_repaint -> all; else the dirty set. */
+    /* Newly-committed scrollback rows to append above the live viewport. */
+    int new_scroll = s->scroll_len - s->scroll_drained;
+
+    /* Which live rows to emit: full_repaint -> all; else the dirty set. */
     int any = s->full_repaint;
     if (!any && s->dirty)
         for (int y = 0; y < s->rows; ++y) if (s->dirty[y]) { any = 1; break; }
-    if (!any) return Qnil;
+    if (!any && new_scroll <= 0) return Qnil;
 
     const int full = s->full_repaint;
-
-    /* One row's worth of UTF-8 (cols codepoints, up to 4 bytes each). */
     size_t rowcap = (size_t)s->cols * 4 + 4;
     char *rowbuf = malloc(rowcap);
 
-    /* Collect [ROWNUM TEXT RUNS] triples for each emitted row. */
+    /* --- scrollback rows drained this poll (each an [TEXT RUNS] pair) --- */
+    emacs_value scroll_vec;
+    if (new_scroll > 0) {
+        emacs_value *sv = malloc(sizeof(emacs_value) * (size_t)new_scroll);
+        for (int i = 0; i < new_scroll; ++i) {
+            const Cell *row = s->scroll + (size_t)(s->scroll_drained + i) * s->cols;
+            emacs_value text, rns;
+            render_row(e, s, row, rowbuf, &text, &rns);
+            emacs_value pair[2] = { text, rns };
+            sv[i] = e->funcall(e, e->intern(e, "vector"), 2, pair);
+        }
+        scroll_vec = e->funcall(e, e->intern(e, "vector"), new_scroll, sv);
+        free(sv);
+        s->scroll_drained = s->scroll_len;
+    } else {
+        scroll_vec = e->funcall(e, e->intern(e, "vector"), 0, NULL);
+    }
+
+    /* --- live dirty rows (each an [ROWNUM TEXT RUNS] triple) --- */
     emacs_value *rowvals = malloc(sizeof(emacs_value) * (size_t)s->rows);
     int nrows = 0;
-    emacs_value runs[4096];
-
     for (int y = 0; y < s->rows; ++y) {
         if (!full && !(s->dirty && s->dirty[y])) continue;
-        size_t tp = 0;
-        int char_pos = 0;              /* row-local char index */
-        int nruns = 0;
-        int x = 0;
-        while (x < s->cols) {
-            uint16_t st = s->grid[y * s->cols + x].style;
-            int beg = char_pos, rx = x;
-            while (rx < s->cols && s->grid[y * s->cols + rx].style == st) {
-                uint32_t cp = s->grid[y * s->cols + rx].ch;
-                if (cp < 0x80) rowbuf[tp++] = (char)cp;
-                else if (cp < 0x800) { rowbuf[tp++]=(char)(0xC0|(cp>>6)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
-                else if (cp < 0x10000){ rowbuf[tp++]=(char)(0xE0|(cp>>12)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
-                else { rowbuf[tp++]=(char)(0xF0|(cp>>18)); rowbuf[tp++]=(char)(0x80|((cp>>12)&0x3F)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
-                ++char_pos; ++rx;
-            }
-            int end = char_pos;
-            StyleEntry *se = (st < MAX_STYLES) ? &s->styles[st] : NULL;
-            if (se && se->valid && nruns < 4094) {
-                emacs_value tuple[5] = {
-                    e->make_integer(e, beg),
-                    e->make_integer(e, end),
-                    color_to_lisp(e, se->fg),
-                    color_to_lisp(e, se->bg),
-                    e->make_integer(e, se->attrs),
-                };
-                runs[nruns++] = e->funcall(e, e->intern(e, "list"), 5, tuple);
-            }
-            x = rx;
-        }
-        emacs_value triple[3] = {
-            e->make_integer(e, y),
-            make_str(e, rowbuf, tp),
-            e->funcall(e, e->intern(e, "vector"), nruns, runs),
-        };
+        emacs_value text, rns;
+        render_row(e, s, s->grid + (size_t)y * s->cols, rowbuf, &text, &rns);
+        emacs_value triple[3] = { e->make_integer(e, y), text, rns };
         rowvals[nrows++] = e->funcall(e, e->intern(e, "vector"), 3, triple);
     }
 
     free(rowbuf);
 
-    /* Consume the damage. */
     if (s->dirty) memset(s->dirty, 0, (size_t)s->rows);
     s->full_repaint = 0;
 
-    /* Content height: agentty pads its canvas to a fixed (tall) surface, but
-     * the trailing rows are blank.  Report only up to the last non-blank row
-     * so the host buffer is exactly as tall as real content -- no black gap
-     * below the composer.  A cell is blank iff it's a space in the default
-     * style (0). */
+    /* Content height: trim trailing blank rows so the live region is exactly as
+     * tall as real content (no black gap below the composer). */
     int content_rows = 1;
     for (int y = s->rows - 1; y >= 0; --y) {
         int blank = 1;
@@ -497,13 +568,12 @@ static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
         }
         if (!blank) { content_rows = y + 1; break; }
     }
-    /* never hide the cursor row */
     if (s->cur_row + 1 > content_rows) content_rows = s->cur_row + 1;
 
     emacs_value rows_vec = e->funcall(e, e->intern(e, "vector"), nrows, rowvals);
     free(rowvals);
 
-    emacs_value out[7] = {
+    emacs_value out[8] = {
         e->make_integer(e, s->cols),
         e->make_integer(e, content_rows),
         e->make_integer(e, s->cur_row),
@@ -511,8 +581,9 @@ static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
         e->make_integer(e, s->cur_vis),
         full ? Qt : Qnil,
         rows_vec,
+        scroll_vec,
     };
-    return e->funcall(e, e->intern(e, "vector"), 7, out);
+    return e->funcall(e, e->intern(e, "vector"), 8, out);
 }
 
 /* --------------------------------------------------------------- registry -- */

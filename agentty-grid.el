@@ -6,20 +6,22 @@
 ;; AGENTTY_HOST=emacs, emits BINARY GRID FRAMES (maya::RenderBackend::Grid)
 ;; instead of ANSI: an APC-wrapped stream of cell runs + a style table.  The
 ;; companion dynamic module `agentty-grid.so' owns the pty and the hot decode
-;; loop; it hands us, on each poll, a fully-resolved snapshot:
+;; loop; it hands us, on each poll, an INCREMENTAL snapshot:
 ;;
-;;   [COLS ROWS CUR-ROW CUR-COL CUR-VIS TEXT RUNS]
+;;   [COLS ROWS CUR-ROW CUR-COL CUR-VIS FULL LIVE-ROWS SCROLL-ROWS]
 ;;
-;; where TEXT is the whole grid (ROWS lines of COLS chars, \n-joined) and RUNS
-;; is a vector of (BEG END FG BG ATTRS) descriptors in CHARACTER positions.
-;; FG/BG are nil (default) | an int (0-15 named, 16-271 = 256-index+256) |
-;; "#rrggbb"; ATTRS is a bitmask (bold dim italic underline strike inverse).
+;; LIVE-ROWS is a vector of [ROWNUM TEXT RUNS] triples for the rows that
+;; changed since the last poll (the live viewport); SCROLL-ROWS is a vector of
+;; [TEXT RUNS] pairs for rows the app just committed to history (scrollback).
+;; RUNS are row-local (BEG END FG BG ATTRS): FG/BG are nil | int (0-15 named,
+;; 16-271 = 256-index+256) | "#rrggbb"; ATTRS is a bitmask.
 ;;
-;; All we do here is: drive a poll timer, splat TEXT into the buffer, and
-;; apply faces from the runs.  No terminal emulation, no ANSI reparse -- the
-;; C module already resolved every cell.  This is the "great rendering,
-;; native speed" path; vterm remains the fallback in agentty-agent.el when the
-;; module can't be built (non-Linux, no compiler, dynamic modules disabled).
+;; The buffer has two regions: a FROZEN SCROLLBACK PREFIX (committed history,
+;; appended-to and never rewritten) and the LIVE VIEWPORT below it (rewritten
+;; in place each poll).  A marker separates them.  Scrolled-off turns land in
+;; the frozen prefix, so Emacs's own window gives real scrollback (C-v/M-v,
+;; isearch, copy) -- and it's fast because only damaged rows are touched.
+;; vterm remains the fallback in agentty-agent.el when the module can't build.
 
 ;;; Code:
 
@@ -72,27 +74,24 @@ returns nil cheaply and paints nothing."
 (defvar-local agentty-grid--timer nil  "Poll timer for this buffer.")
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
+(defvar-local agentty-grid--live-start nil
+  "Marker at the first char of the live viewport.  Everything BEFORE it is
+frozen scrollback (committed history, never rewritten); the live grid is
+rewritten in place from here down.")
 (defvar-local agentty-grid--follow nil
   "Optional (funcall FN PAYLOAD) hook for OSC-style follow-along.")
 
 ;;;; face construction ---------------------------------------------------------
-;;
-;; A run gives us FG BG (nil|int|hex) + ATTRS bits.  We turn that into an
-;; anonymous face plist and cache it so identical runs across frames reuse one
-;; face object (Emacs interns them by `equal' when we cache).
 
 (defvar agentty-grid--face-cache (make-hash-table :test 'equal))
 
 (defconst agentty-grid--ansi16
-  ;; xterm default 16-colour palette, so named indices render close to vterm.
   ["black" "red3" "green3" "yellow3" "blue2" "magenta3" "cyan3" "gray90"
    "gray50" "red" "green" "yellow" "DeepSkyBlue1" "magenta" "cyan" "white"]
   "Fallback names for the 16 ANSI colours (indices 0-15).")
 
 (defun agentty-grid--color (spec)
-  "Resolve a colour SPEC (nil|int|\"#rrggbb\") to an Emacs colour string or nil.
-Ints 0-15 are the ANSI 16; 16-271 map to xterm-256 index (spec-256); a
-string is a literal hex colour."
+  "Resolve a colour SPEC (nil|int|\"#rrggbb\") to an Emacs colour string or nil."
   (cond
    ((null spec) nil)
    ((stringp spec) spec)
@@ -106,12 +105,12 @@ string is a literal hex colour."
   "Return \"#rrggbb\" for xterm-256 palette index I (0-255)."
   (cond
    ((< i 16) (aref agentty-grid--ansi16 i))
-   ((< i 232)                            ; 6x6x6 colour cube
+   ((< i 232)
     (let* ((n (- i 16))
            (r (/ n 36)) (g (/ (% n 36) 6)) (b (% n 6))
            (v (lambda (c) (if (zerop c) 0 (+ 55 (* c 40))))))
       (format "#%02x%02x%02x" (funcall v r) (funcall v g) (funcall v b))))
-   (t                                    ; grayscale ramp
+   (t
     (let ((l (+ 8 (* (- i 232) 10))))
       (format "#%02x%02x%02x" l l l)))))
 
@@ -135,71 +134,105 @@ string is a literal hex colour."
           (puthash key face agentty-grid--face-cache)
           face))))
 
+(defun agentty-grid--apply-runs (bol line-end runs)
+  "Apply RUNS (row-local BEG END FG BG ATTRS) to the line at [BOL LINE-END)."
+  (add-face-text-property bol line-end 'default t)
+  (cl-loop for run across runs do
+           (let ((beg (nth 0 run)) (end (nth 1 run))
+                 (fg (nth 2 run)) (bg (nth 3 run)) (attrs (nth 4 run)))
+             (add-face-text-property
+              (min line-end (+ bol beg))
+              (min line-end (+ bol end))
+              (agentty-grid--face fg bg attrs) t))))
+
 ;;;; painting ------------------------------------------------------------------
 
-(defun agentty-grid--ensure-lines (n cols)
-  "Make the current buffer hold exactly N lines of COLS spaces."
+(defun agentty-grid--reset-live (rows cols)
+  "(Re)build the live region: ROWS blank lines of COLS, starting at the marker.
+Everything before `agentty-grid--live-start' (frozen scrollback) is preserved."
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
-        (blank (make-string cols ?\s)))
-    (erase-buffer)
-    (dotimes (i n)
+        (blank (make-string cols ?\s))
+        (start (if agentty-grid--live-start
+                   (marker-position agentty-grid--live-start)
+                 (point-min))))
+    (delete-region start (point-max))
+    (goto-char start)
+    (unless agentty-grid--live-start
+      (setq agentty-grid--live-start (copy-marker start nil)))
+    (set-marker agentty-grid--live-start start)
+    (set-marker-insertion-type agentty-grid--live-start nil)
+    (dotimes (i rows)
       (insert blank)
-      (when (< (1+ i) n) (insert "\n")))))
+      (when (< (1+ i) rows) (insert "\n")))))
 
-(defun agentty-grid--goto-row (row)
-  "Move point to the start of grid ROW (0-based).  Returns non-nil if it exists."
-  (goto-char (point-min))
-  (zerop (forward-line row)))
+(defun agentty-grid--live-count ()
+  "Number of lines in the live region (from the marker to point-max)."
+  (if agentty-grid--live-start
+      (1+ (count-lines (marker-position agentty-grid--live-start) (point-max)))
+    0))
+
+(defun agentty-grid--append-scrollback (scroll)
+  "Append committed SCROLL rows ([TEXT RUNS] pairs) to the frozen prefix.
+Inserts them just before the live-region marker so they become permanent
+history above the live viewport."
+  (when (and agentty-grid--live-start (> (length scroll) 0))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (save-excursion
+        (goto-char (marker-position agentty-grid--live-start))
+        ;; insert scrollback lines BEFORE the marker (insertion-type nil keeps
+        ;; the marker advancing past them, so it stays at the live region).
+        (cl-loop for pair across scroll do
+                 (let ((text (aref pair 0))
+                       (runs (aref pair 1))
+                       (bol (point)))
+                   (insert text "\n")
+                   (agentty-grid--apply-runs bol (1- (point)) runs)))))))
 
 (defun agentty-grid--paint (snap)
   "Apply one incremental SNAPSHOT to the current buffer.
-SNAP = [COLS ROWS CROW CCOL CVIS FULL ROWS] where each ROWS entry is
-[ROWNUM TEXT RUNS] and RUNS are row-local (BEG END FG BG ATTRS)."
-  (let* ((cols (aref snap 0))
-         (rows (aref snap 1))
-         (crow (aref snap 2))
-         (ccol (aref snap 3))
-         (cvis (aref snap 4))
-         (full (aref snap 5))
-         (dirty (aref snap 6))
+SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
+  (let* ((cols   (aref snap 0))
+         (rows   (aref snap 1))
+         (crow   (aref snap 2))
+         (ccol   (aref snap 3))
+         (cvis   (aref snap 4))
+         (full   (aref snap 5))
+         (live   (aref snap 6))
+         (scroll (aref snap 7))
          (inhibit-read-only t)
          (inhibit-modification-hooks t))
     (setq agentty-grid--cols cols agentty-grid--rows rows)
-    ;; On a full frame (first paint / resize / clear) reshape the buffer to the
-    ;; right number of blank rows; row replacements below then fill them in.
-    (when (or full (/= (line-number-at-pos (point-max)) rows))
-      (agentty-grid--ensure-lines rows cols))
-    ;; Rewrite ONLY the dirty rows -- this is the hot path; untouched rows keep
-    ;; their text + faces, so Emacs redisplay repaints just the changed lines.
-    (cl-loop for entry across dirty do
-             (let ((rownum (aref entry 0))
-                   (text   (aref entry 1))
-                   (runs   (aref entry 2)))
-               (when (agentty-grid--goto-row rownum)
-                 (let ((bol (point))
-                       (eol (line-end-position)))
-                   (delete-region bol eol)
-                   (goto-char bol)
-                   (insert text)
-                   (let ((line-end (point)))
-                     (add-face-text-property bol line-end 'default t)
-                     (cl-loop for run across runs do
-                              (let ((beg (nth 0 run)) (end (nth 1 run))
-                                    (fg (nth 2 run)) (bg (nth 3 run))
-                                    (attrs (nth 4 run)))
-                                (add-face-text-property
-                                 (min line-end (+ bol beg))
-                                 (min line-end (+ bol end))
-                                 (agentty-grid--face fg bg attrs) t)))))))
-             )
-    ;; place point at the cursor cell
-    (when (agentty-grid--goto-row crow)
-      (forward-char (min ccol (max 0 (- (line-end-position) (point)))))
-      (setq cursor-type (if (zerop cvis) nil 'box)))
-    ;; pin the viewport to the top -- the grid IS the window
+    ;; 1. Scrollback first: committed rows join the frozen prefix.
+    (agentty-grid--append-scrollback scroll)
+    ;; 2. Reshape the live region on a full frame or a row-count change.
+    (when (or full (null agentty-grid--live-start)
+              (/= (agentty-grid--live-count) rows))
+      (agentty-grid--reset-live rows cols))
+    ;; 3. Rewrite only the dirty live rows (relative to the marker).
+    (let ((base (marker-position agentty-grid--live-start)))
+      (cl-loop for entry across live do
+               (let ((rownum (aref entry 0))
+                     (text   (aref entry 1))
+                     (runs   (aref entry 2)))
+                 (goto-char base)
+                 (when (zerop (forward-line rownum))
+                   (let ((bol (point)) (eol (line-end-position)))
+                     (delete-region bol eol)
+                     (goto-char bol)
+                     (insert text)
+                     (agentty-grid--apply-runs bol (point) runs)))))
+      ;; 4. Cursor at CROW/CCOL within the live region.
+      (goto-char base)
+      (when (zerop (forward-line crow))
+        (forward-char (min ccol (max 0 (- (line-end-position) (point)))))
+        (setq cursor-type (if (zerop cvis) nil 'box))))
+    ;; 5. Keep the live viewport in view: park the window near the bottom so
+    ;;    the composer is visible, but leave scrollback reachable above.
     (when-let ((win (get-buffer-window (current-buffer) t)))
-      (set-window-start win (point-min) t))))
+      (set-window-point win (point))
+      (redisplay))))
 
 (defun agentty-grid--tick (buf)
   "Poll BUF's session and paint if there's a new frame."
@@ -209,7 +242,6 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL ROWS] where each ROWS entry is
                (agentty-grid--alive-p agentty-grid--handle))
           (when-let ((snap (agentty-grid--poll agentty-grid--handle)))
             (agentty-grid--paint snap))
-        ;; child died -> stop the timer, note it in the buffer
         (agentty-grid--stop-timer)
         (let ((inhibit-read-only t))
           (goto-char (point-max))
@@ -250,11 +282,10 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL ROWS] where each ROWS entry is
     (let ((mods (event-modifiers k))
           (basic (event-basic-type k)))
       (cond
-       ;; C-<letter> -> control byte
        ((and (memq 'control mods) (integerp basic) (<= ?a basic ?z))
         (string (- basic ?a -1)))
-       ((and (memq 'control mods) (eq basic ?\ )) (string 0)) ; C-SPC -> NUL
-       ((memq 'meta mods)                                     ; M-x -> ESC x
+       ((and (memq 'control mods) (eq basic ?\ )) (string 0))
+       ((memq 'meta mods)
         (concat "\e" (string basic)))
        ((eq k 'return) "\r")
        ((integerp k) (string k))
@@ -280,20 +311,14 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL ROWS] where each ROWS entry is
 
 (defvar agentty-grid-mode-map
   (let ((map (make-sparse-keymap)))
-    ;; Route (almost) everything to the pty.  We bind the printable + control
-    ;; range and the special keys to the sender; C-x stays a live Emacs prefix
-    ;; so the dock remains escapable (C-x o, C-x b, ...).
     (define-key map [t] #'agentty-grid--send-key)
-    ;; printable ASCII + common controls, EXCEPT C-x (24) which we keep as an
-    ;; Emacs prefix -- binding it to a command would make "C-x o" undefinable.
     (dotimes (i 128)
-      (unless (= i 24)                  ; C-x
+      (unless (= i 24)
         (define-key map (vector i) #'agentty-grid--send-key)))
     (dolist (sym '(return tab backtab backspace delete escape
                    up down left right home end prior next insert
                    C-return))
       (define-key map (vector sym) #'agentty-grid--send-key))
-    ;; keep the dock escapable without going through agentty
     (define-key map (kbd "C-x o") #'other-window)
     (define-key map (kbd "C-x b") #'switch-to-buffer)
     (define-key map (kbd "C-x C-x") #'agentty-grid--send-cx)
@@ -349,7 +374,8 @@ PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir."
       (unless h (error "agentty-grid: failed to spawn %s" program))
       (setq agentty-grid--handle h
             agentty-grid--cols cols
-            agentty-grid--rows rows)
+            agentty-grid--rows rows
+            agentty-grid--live-start nil)
       (agentty-grid--start-timer)
       buf)))
 
