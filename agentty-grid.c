@@ -77,6 +77,7 @@ typedef struct {
      * repaint all of it, which reads as a blink. */
     unsigned char *dirty_rows;   /* rows bytes */
     int   all_dirty;             /* force a full screen rewrite */
+    int   scrolled;              /* rows scrolled off since the last drain */
 
     unsigned char *acc;        /* undecoded byte accumulator */
     size_t acc_len, acc_cap;
@@ -161,8 +162,18 @@ static void scroll_up(Term *t, int n) {
     for (int i = keep * t->cols; i < t->rows * t->cols; ++i) {
         t->screen[i].ch = ' '; t->screen[i].style = 0;
     }
+    /* A scroll SHIFTS content up; it does not rewrite it.  The rows that were
+     * already correct in the host's buffer are still correct, just one row
+     * higher, and the host handles that by moving its screen marker.  So shift
+     * the damage set the same way and mark only the newly-exposed rows at the
+     * bottom.  Setting all_dirty here forced a full-screen rewrite on every
+     * scroll-off, which is what blinked when a row went into scrollback. */
+    if (t->dirty_rows) {
+        if (keep > 0) memmove(t->dirty_rows, t->dirty_rows + n, (size_t)keep);
+        for (int y = keep; y < t->rows; ++y) t->dirty_rows[y] = 1;
+    }
     t->dirty = 1;
-    t->all_dirty = 1;      /* every screen row shifted */
+    t->scrolled += n;          /* tell the host how far to move its marker */
 }
 
 static void apply_frame(Term *t, const unsigned char *buf, size_t len) {
@@ -373,6 +384,17 @@ static emacs_value color_lisp(emacs_env *e, GColor c) {
     }
 }
 
+/* (agentty-grid--take-scrolled H) -> rows scrolled off since the last call.
+ * The host advances its screen marker by this many lines instead of
+ * rewriting the screen: the rows are unchanged, only shifted. */
+static emacs_value F_take_scrolled(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
+    (void)n; (void)d;
+    Term *t = term_of(e, a[0]);
+    if (!t) return e->make_integer(e, 0);
+    int s = t->scrolled; t->scrolled = 0;
+    return e->make_integer(e, s);
+}
+
 /* (agentty-grid--dirty-rows H) -> vector of screen row indices to redraw,
  * or t meaning "all of them".  Consumes the damage set. */
 static emacs_value F_dirty_rows(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
@@ -486,6 +508,7 @@ int emacs_module_init(struct emacs_runtime *rt) {
     bind(e, "agentty-grid--screen-rows", 1, 1, F_screen_rows, "Screen height in rows.");
     bind(e, "agentty-grid--evicted",     1, 1, F_evicted,     "Rows dropped off the ring front.");
     bind(e, "agentty-grid--dirty-rows",  1, 1, F_dirty_rows,  "Damaged screen rows (vector), or t for all.");
+    bind(e, "agentty-grid--take-scrolled",1, 1, F_take_scrolled,"Rows scrolled off since the last call.");
     bind(e, "agentty-grid--render",     3, 3, F_render,     "Render [TOP,TOP+HEIGHT) -> [TEXT SPANS].");
 
     emacs_value feat = e->intern(e, "agentty-grid-module");

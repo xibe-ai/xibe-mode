@@ -61,6 +61,7 @@
 (declare-function agentty-grid--screen-rows "agentty-grid.so")
 (declare-function agentty-grid--evicted "agentty-grid.so")
 (declare-function agentty-grid--dirty-rows "agentty-grid.so")
+(declare-function agentty-grid--take-scrolled "agentty-grid.so")
 (declare-function agentty-grid--render "agentty-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
@@ -166,7 +167,19 @@ starved the event loop so scrolling could not move."
                 agentty-grid--sb-drawn 0
                 agentty-grid--screen-beg nil)
           (erase-buffer))
-        ;; 1. Append any scrollback rows we have not written yet.
+        ;; 1. Rows that scrolled off.  Their text is ALREADY in the buffer --
+        ;;    a scroll only shifts content up -- so we just advance the screen
+        ;;    marker past them and they become scrollback in place.  Inserting
+        ;;    them (and then rewriting the screen) is what blinked whenever a
+        ;;    row went into scrollback.
+        (let ((scrolled (agentty-grid--take-scrolled term)))
+          (when (and (> scrolled 0) agentty-grid--screen-beg)
+            (goto-char (marker-position agentty-grid--screen-beg))
+            (forward-line scrolled)
+            (set-marker agentty-grid--screen-beg (point))
+            (setq agentty-grid--sb-drawn sb)))
+        ;; Any scrollback we still have not written (first paint, or a rebuild)
+        ;; is appended once.
         (when (> sb agentty-grid--sb-drawn)
           (let* ((from agentty-grid--sb-drawn)
                  (snap (agentty-grid--render term from (- sb from))))
