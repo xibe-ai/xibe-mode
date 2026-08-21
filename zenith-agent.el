@@ -124,49 +124,80 @@ binary.  Signals if the user declines and nothing is on PATH."
   (let ((buf (get-buffer zenith-agent-buffer-name)))
     (and buf (get-buffer-process buf) t)))
 
-(defun zenith-agent-buffer ()
-  "Return the agent vterm buffer, spawning agentty if needed."
-  (unless (require 'vterm nil t)
-    (user-error "Zenith agent needs the `vterm' package (M-x package-install vterm)"))
-  (let ((buf (get-buffer zenith-agent-buffer-name)))
-    (if (and buf (get-buffer-process buf))
-        buf
-      ;; agentty's CWD is the Emacs workspace (where you opened it) -- that's
-      ;; its working context.  The -w flag is a SEPARATE thing: the filesystem
-      ;; access BOUNDARY, which we open to "/" by default (gate off).  Sandbox
-      ;; is off by default too.  Both are defcustoms; nil omits the flag.
-      (let* ((root (zenith-workspace-ensure))
-             (default-directory root)          ; <- becomes agentty's cwd
-             (program (zenith-agent--program))
-             (flags (append
-                     (when zenith-agentty-sandbox
-                       (list "--sandbox" zenith-agentty-sandbox))
-                     (when zenith-agentty-boundary
-                       (list "-w" zenith-agentty-boundary))
-                     zenith-agentty-args))
-             (cmd (string-join
-                   (cons (shell-quote-argument program)
-                         (mapcar #'shell-quote-argument flags))
-                   " ")))
-        (setq buf (get-buffer-create zenith-agent-buffer-name))
-        (with-current-buffer buf
-          (let ((vterm-shell cmd)
-                (vterm-environment
-                 (append '("AGENTTY_HOST=emacs") vterm-environment)))
-            (vterm-mode))
-          (zenith-agent--register-osc)
-          (setq-local mode-line-format nil))
-        buf))))
+(defun zenith-agent--spawn (buf)
+  "Start agentty's vterm process in BUF.  Must be called while BUF is shown
+in its side window so vterm reads the real dimensions."
+  (let* ((root (zenith-workspace-ensure))
+         (default-directory root)          ; <- becomes agentty's cwd
+         (program (zenith-agent--program))
+         (flags (append
+                 (when zenith-agentty-sandbox
+                   (list "--sandbox" zenith-agentty-sandbox))
+                 (when zenith-agentty-boundary
+                   (list "-w" zenith-agentty-boundary))
+                 zenith-agentty-args))
+         (cmd (string-join
+               (cons (shell-quote-argument program)
+                     (mapcar #'shell-quote-argument flags))
+               " ")))
+    (with-current-buffer buf
+      (let ((vterm-shell cmd)
+            (vterm-environment
+             (append '("AGENTTY_HOST=emacs") vterm-environment)))
+        (vterm-mode))
+      (zenith-agent--register-osc)
+      ;; Keep agentty's PTY size synced when the user drags the dock divider
+      ;; or the frame resizes -- otherwise maya renders to a stale size and
+      ;; the TUI overflows / clips.
+      (add-hook 'window-size-change-functions
+                #'zenith-agent--on-size-change nil t))))
+
+(defun zenith-agent--on-size-change (frame-or-win)
+  "Re-sync agentty's PTY when its window changes size."
+  (let ((win (zenith-layout-window 'agent)))
+    (when (and win (window-live-p win)
+               (or (eq frame-or-win (window-frame win))
+                   (eq frame-or-win win)))
+      (zenith-agent--sync-size win))))
 
 (defun zenith-agent-show ()
-  "Show the Agent dock, spawning agentty if needed."
+  "Show the Agent dock, spawning agentty at the correct size if needed."
   (interactive)
-  (zenith-layout-show 'agent (zenith-agent-buffer) t))
+  (let* ((fresh (not (and (get-buffer zenith-agent-buffer-name)
+                          (get-buffer-process zenith-agent-buffer-name))))
+         (buf (get-buffer-create zenith-agent-buffer-name))
+         (win (zenith-layout-show 'agent buf t)))
+    (when fresh
+      ;; CRITICAL: dock the buffer FIRST, then start vterm, so vterm reads the
+      ;; real side-window geometry -- starting the PTY before the window
+      ;; exists gives agentty a wrong (too-small) size and the TUI overflows.
+      (unless (require 'vterm nil t)
+        (user-error "Zenith agent needs the `vterm' package"))
+      (with-selected-window win
+        (zenith-agent--spawn buf))
+      ;; Belt-and-braces: push the exact window size to the PTY now, and keep
+      ;; it synced when the dock is resized.
+      (zenith-agent--sync-size win))
+    win))
+
+(defun zenith-agent--sync-size (win)
+  "Force agentty's PTY to match WIN's current body size, and keep it synced."
+  (when (window-live-p win)
+    (let ((proc (get-buffer-process (window-buffer win))))
+      (when (process-live-p proc)
+        (ignore-errors
+          (set-process-window-size proc (window-body-height win)
+                                   (window-body-width win)))
+        (when (fboundp 'vterm--window-adjust-process-window-size)
+          (with-selected-window win
+            (ignore-errors (vterm--window-adjust-process-window-size))))))))
 
 (defun zenith-agent-toggle ()
   "Toggle the Agent dock."
   (interactive)
-  (zenith-layout-toggle 'agent #'zenith-agent-show))
+  (if (zenith-layout-visible-p 'agent)
+      (zenith-layout-hide 'agent)
+    (zenith-agent-show)))
 
 (defun zenith-agent-restart ()
   "Kill and respawn agentty (applies changed .agentty config + flags)."
