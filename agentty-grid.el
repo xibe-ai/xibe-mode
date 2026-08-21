@@ -81,11 +81,13 @@ module (`agentty-grid.so') is found regardless of the running Emacs's
 (declare-function agentty-grid--resize "agentty-grid.so")
 (declare-function agentty-grid--alive-p "agentty-grid.so")
 (declare-function agentty-grid--kill "agentty-grid.so")
+(declare-function agentty-grid--new "agentty-grid.so")
+(declare-function agentty-grid--feed "agentty-grid.so")
+(declare-function agentty-grid--free "agentty-grid.so")
 
 ;;;; per-buffer state ----------------------------------------------------------
 
-(defvar-local agentty-grid--handle nil "Session handle from the module.")
-(defvar-local agentty-grid--timer nil  "Poll timer for this buffer.")
+(defvar-local agentty-grid--handle nil "Decoder session handle from the module.")
 (defvar-local agentty-grid--cols 0)
 (defvar-local agentty-grid--rows 0)
 (defvar-local agentty-grid--live-start nil
@@ -261,49 +263,19 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
                         (apply #'format fmt args) "\n")))
       (write-region line nil agentty-grid--trace t 'silent))))
 
-(defun agentty-grid--tick (buf)
-  "Poll BUF's session and paint if there's a new frame.
-Wrapped so a transient paint/poll error NEVER kills the repeating timer
-(which would freeze the dock) — the error is logged and the next tick retries."
-  (when (buffer-live-p buf)
-    (with-current-buffer buf
-      (condition-case err
-          (if (and agentty-grid--handle
-                   (agentty-grid--alive-p agentty-grid--handle))
-              (let ((snap (agentty-grid--poll agentty-grid--handle)))
-                (when snap
-                  (agentty-grid--paint snap)
-                  ;; Timer runs against a NON-Emacs fd: Emacs won't wake for the
-                  ;; pty, so force a redisplay of the freshly painted rows.
-                  (when (get-buffer-window buf t)
-                    (redisplay))))
-            (agentty-grid--stop-timer)
-            (let ((inhibit-read-only t))
-              (goto-char (point-max))
-              (insert "\n[agentty exited]\n")))
-        (error
-         (agentty-grid--log "tick ERROR: %S" err))))))
-
-(defun agentty-grid--start-timer ()
-  (unless agentty-grid--timer
-    (setq agentty-grid--timer
-          (run-with-timer 0 agentty-grid-poll-interval
-                          #'agentty-grid--tick (current-buffer)))))
-
-(defun agentty-grid--stop-timer ()
-  (when agentty-grid--timer
-    (cancel-timer agentty-grid--timer)
-    (setq agentty-grid--timer nil)))
-
 ;;;; input ---------------------------------------------------------------------
 
+(defvar-local agentty-grid--proc nil
+  "The Emacs process object running agentty (owns the pty).")
+
 (defun agentty-grid--send-key ()
-  "Translate this command's key event to bytes and send to the pty."
+  "Translate this command's key event to bytes and send to the process."
   (interactive)
-  (when (and agentty-grid--handle (agentty-grid--alive-p agentty-grid--handle))
+  (when (process-live-p agentty-grid--proc)
     (let* ((keys (this-command-keys-vector))
            (s (agentty-grid--keys->bytes keys)))
-      (when s (agentty-grid--send agentty-grid--handle s)))))
+      (when (and s (> (length s) 0))
+        (process-send-string agentty-grid--proc s)))))
 
 (defun agentty-grid--keys->bytes (keys)
   "Encode a key vector KEYS to the terminal byte string agentty expects."
@@ -347,10 +319,10 @@ isn't a plain character or a known special key encodes to the empty string."
    (t "")))
 
 (defun agentty-grid--send-cx ()
-  "Send a literal C-x to the pty (since C-x is the Emacs prefix here)."
+  "Send a literal C-x to the process (since C-x is the Emacs prefix here)."
   (interactive)
-  (when (and agentty-grid--handle (agentty-grid--alive-p agentty-grid--handle))
-    (agentty-grid--send agentty-grid--handle (string 24))))
+  (when (process-live-p agentty-grid--proc)
+    (process-send-string agentty-grid--proc (string 24))))
 
 (defvar agentty-grid-mode-map
   (let ((map (make-sparse-keymap)))
@@ -391,76 +363,116 @@ isn't a plain character or a known special key encodes to the empty string."
   (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
 
 (defun agentty-grid--on-kill ()
-  (agentty-grid--stop-timer)
-  (when (and agentty-grid--handle
-             (fboundp 'agentty-grid--kill))
-    (ignore-errors (agentty-grid--kill agentty-grid--handle))
+  (when (process-live-p agentty-grid--proc)
+    (ignore-errors (delete-process agentty-grid--proc)))
+  (setq agentty-grid--proc nil)
+  (when (and agentty-grid--handle (fboundp 'agentty-grid--free))
+    (ignore-errors (agentty-grid--free agentty-grid--handle))
     (setq agentty-grid--handle nil)))
 
 (defun agentty-grid--on-size (frame-or-win)
-  "Re-resize the pty to the window's body size on layout change."
+  "Re-resize the pty + decoder to the window's body size on layout change."
   (when-let ((win (get-buffer-window (current-buffer) t)))
     (when (or (eq frame-or-win (window-frame win)) (eq frame-or-win win))
       (agentty-grid--sync-size win))))
 
 (defun agentty-grid--sync-size (win)
-  "Push WIN's body dimensions to the pty."
-  (when (and (window-live-p win) agentty-grid--handle)
+  "Push WIN's body dimensions to the pty (SIGWINCH) and the decoder."
+  (when (window-live-p win)
     (let ((cols (window-body-width win))
           (rows (window-body-height win)))
       (when (and (> cols 0) (> rows 0)
                  (or (/= cols agentty-grid--cols) (/= rows agentty-grid--rows)))
-        (ignore-errors (agentty-grid--resize agentty-grid--handle cols rows))))))
+        (setq agentty-grid--cols cols agentty-grid--rows rows)
+        (when (process-live-p agentty-grid--proc)
+          ;; set-process-window-size sends SIGWINCH; agentty re-renders.
+          (ignore-errors (set-process-window-size agentty-grid--proc rows cols)))
+        (when agentty-grid--handle
+          (ignore-errors (agentty-grid--resize agentty-grid--handle cols rows)))))))
 
 ;;;; entry point ---------------------------------------------------------------
 
+(defun agentty-grid--filter (proc bytes)
+  "Process filter: feed agentty's raw BYTES to the decoder and paint.
+Called by Emacs automatically whenever PROC produces output — fully
+event-driven, no polling timer.  BYTES is a unibyte string of raw pty output."
+  (let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (condition-case err
+            (when agentty-grid--handle
+              ;; Answer a DSR cursor-position query (ESC[6n) agentty sends at
+              ;; startup; without a reply it stalls ~150ms each time.
+              (when (string-match-p "\e\\[6n" bytes)
+                (process-send-string proc "\e[1;1R"))
+              (let ((snap (agentty-grid--feed agentty-grid--handle bytes)))
+                (when snap
+                  (agentty-grid--paint snap)
+                  (when (get-buffer-window buf t) (redisplay)))))
+          (error (agentty-grid--log "filter ERROR: %S" err)))))))
+
+(defun agentty-grid--sentinel (proc _event)
+  "Note when agentty exits."
+  (unless (process-live-p proc)
+    (let ((buf (process-buffer proc)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (goto-char (point-max))
+            (insert "\n[agentty exited]\n")))))))
+
 (defun agentty-grid-spawn (buf program args cwd win)
-  "Spawn agentty in BUF via the grid module, sized to WIN.
-PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir."
+  "Run agentty in BUF via make-process (pty) + a grid-decoding filter.
+PROGRAM is the executable, ARGS a list of flag strings, CWD the working dir.
+This is event-driven: Emacs owns the pty and calls our filter on every chunk
+of output — no polling timer, so frames are never missed and nothing can
+freeze the render."
   (with-current-buffer buf
     (agentty-grid-mode)
     (let* ((cols (max 20 (window-body-width win)))
            (rows (max 4 (window-body-height win)))
-           (argstr (mapconcat #'identity args " "))
-           (h (agentty-grid--spawn program argstr (or cwd "") cols rows)))
-      (unless h (error "agentty-grid: failed to spawn %s" program))
-      (agentty-grid--log "spawn: prog=%s cols=%d rows=%d win-body=%sx%s handle=%s"
-                         program cols rows
-                         (window-body-width win) (window-body-height win) h)
+           (h (agentty-grid--new cols rows)))
+      (unless h (error "agentty-grid: failed to create decoder"))
       (setq agentty-grid--handle h
             agentty-grid--cols cols
             agentty-grid--rows rows
             agentty-grid--live-start nil)
-      ;; agentty is event-driven (fps=0): it emits a 1-row pre-frame before the
-      ;; layout settles, then re-renders on change.  Prime SYNCHRONOUSLY until
-      ;; we've painted a settled frame (content taller than the pre-frame) or a
-      ;; timeout — so the dock shows real content the instant it opens, never a
-      ;; lone blank line.  sleep-for lets wall-clock pass so agentty renders.
-      (let ((deadline (+ (float-time) 1.5))
-            (painted-real nil))
-        (while (and (< (float-time) deadline) (not painted-real))
-          (sleep-for 0.02)
-          (when-let ((snap (agentty-grid--poll h)))
-            (agentty-grid--paint snap)
-            ;; a "real" frame has settled content: more than a couple rows
-            (when (> (aref snap 1) 3) (setq painted-real t))))
-        (agentty-grid--log "prime done: real=%s buf-lines=%s"
-                           painted-real (count-lines (point-min) (point-max))))
-      (agentty-grid--start-timer)
+      ;; Draw an initial blank canvas so the buffer isn't empty before frame 1.
+      (agentty-grid--reset-live rows cols)
+      (let* ((process-connection-type t)   ; force a PTY (job control + TUI)
+             (default-directory (or (and cwd (file-name-as-directory cwd))
+                                    default-directory))
+             ;; AGENTTY_HOST=emacs makes agentty emit binary grid frames.
+             (process-environment
+              (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color")
+                      process-environment))
+             (proc (make-process
+                    :name "agentty"
+                    :buffer buf
+                    :command (cons program args)
+                    :connection-type 'pty
+                    :coding 'raw-text        ; raw bytes both ways
+                    :noquery t
+                    :filter #'agentty-grid--filter
+                    :sentinel #'agentty-grid--sentinel)))
+        (setq agentty-grid--proc proc)
+        (set-process-query-on-exit-flag proc nil)
+        ;; size the pty to the window (SIGWINCH triggers agentty's first render)
+        (ignore-errors (set-process-window-size proc rows cols)))
+      (agentty-grid--log "spawn: prog=%s %dx%d handle=%s proc=%s"
+                         program cols rows h agentty-grid--proc)
       buf)))
 
 (defun agentty-grid-send-string (buf string)
   "Type STRING into BUF's agentty session."
   (with-current-buffer buf
-    (when (and agentty-grid--handle (agentty-grid--alive-p agentty-grid--handle))
-      (agentty-grid--send agentty-grid--handle string))))
+    (when (process-live-p agentty-grid--proc)
+      (process-send-string agentty-grid--proc string))))
 
 (defun agentty-grid-live-p (buf)
   "Non-nil if BUF has a live grid session."
   (and (buffer-live-p buf)
-       (with-current-buffer buf
-         (and agentty-grid--handle
-              (agentty-grid--alive-p agentty-grid--handle)))))
+       (process-live-p (buffer-local-value 'agentty-grid--proc buf))))
 
 (provide 'agentty-grid)
 ;;; agentty-grid.el ends here

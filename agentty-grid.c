@@ -345,6 +345,20 @@ static emacs_value Qnil, Qt;
 static intmax_t extract_int(emacs_env *e, emacs_value v) {
     return e->extract_integer(e, v);
 }
+
+/* Copy an Emacs string's bytes into a fresh malloc'd buffer (caller frees).
+ * copy_string_contents gives UTF-8 bytes for multibyte strings and raw bytes
+ * for unibyte strings; either way that's what agentty wrote on the pty.
+ * Sets *out_len to the byte count (excluding the NUL). */
+static char *extract_str_raw(emacs_env *e, emacs_value v, size_t *out_len) {
+    ptrdiff_t len = 0;
+    if (!e->copy_string_contents(e, v, NULL, &len)) { *out_len = 0; return NULL; }
+    char *buf = malloc((size_t)len);
+    if (!buf) { *out_len = 0; return NULL; }
+    if (!e->copy_string_contents(e, v, buf, &len)) { free(buf); *out_len = 0; return NULL; }
+    *out_len = (len > 0) ? (size_t)(len - 1) : 0;   /* len includes the NUL */
+    return buf;
+}
 static char *extract_str(emacs_env *e, emacs_value v, size_t *len_out) {
     ptrdiff_t len = 0;
     e->copy_string_contents(e, v, NULL, &len);
@@ -454,8 +468,10 @@ static emacs_value F_kill(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     int h = (int)extract_int(e, args[0]);
     Session *s = session_get(h);
     if (!s) return Qnil;
-    if (s->alive) { kill(s->pid, SIGKILL); waitpid(s->pid, NULL, 0); }
-    close(s->fd);
+    /* Only touch a real pty/child.  Decoder-only sessions (F_new) have
+     * pid=-1/fd=-1 -- kill(-1) would signal our whole process group. */
+    if (s->alive && s->pid > 0) { kill(s->pid, SIGKILL); waitpid(s->pid, NULL, 0); }
+    if (s->fd >= 0) close(s->fd);
     free(s->inbuf); free(s->grid); free(s->dirty); free(s->scroll); free(s);
     g_sessions[h] = NULL;
     return Qt;
@@ -521,14 +537,9 @@ static void render_row(emacs_env *e, Session *s, const Cell *cells,
     *out_runs = e->funcall(e, e->intern(e, "vector"), nruns, runs);
 }
 
-static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
-                          void *data) {
-    (void)nargs; (void)data;
-    Session *s = session_get((int)extract_int(e, args[0]));
-    if (!s) return Qnil;
-    pty_read(s);
-    drain_frames(s);
-
+/* Build the incremental snapshot vector from the current decoder state.
+ * Returns nil when there's nothing new (no dirty rows, no scrollback). */
+static emacs_value poll_snapshot(emacs_env *e, Session *s) {
     /* Newly-committed scrollback rows to append above the live viewport. */
     int new_scroll = s->scroll_len - s->scroll_drained;
 
@@ -605,7 +616,65 @@ static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
     return e->funcall(e, e->intern(e, "vector"), 8, out);
 }
 
+static emacs_value F_poll(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                          void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s) return Qnil;
+    pty_read(s);
+    drain_frames(s);
+    return poll_snapshot(e, s);
+}
+
 /* --------------------------------------------------------------- registry -- */
+
+/* (agentty-grid--new COLS ROWS) -> handle
+ * Create a DECODER-ONLY session: no pty, no child.  Emacs owns the process
+ * (make-process) and feeds us bytes via F_feed.  This is the correct,
+ * event-driven model — Emacs's process filter calls us exactly when agentty
+ * produces output, so there is no polling timer to miss frames or die. */
+static emacs_value F_new(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                         void *data) {
+    (void)nargs; (void)data;
+    int cols = (int)extract_int(e, args[0]);
+    int rows = (int)extract_int(e, args[1]);
+    if (cols < 1) cols = 80;
+    if (rows < 1) rows = 24;
+    Session *s = calloc(1, sizeof(Session));
+    grid_alloc(s, cols, rows);
+    s->cur_vis = 1;
+    s->alive   = 1;
+    s->fd      = -1;      /* no pty; Emacs owns the process */
+    s->pid     = -1;
+    int h = session_alloc(s);
+    if (h < 0) { free(s->grid); free(s->dirty); free(s->scroll); free(s); return Qnil; }
+    return e->make_integer(e, h);
+}
+
+/* (agentty-grid--feed HANDLE BYTES) -> same vector as poll, or nil
+ * Append raw agentty output BYTES, decode complete grid frames, and return the
+ * incremental snapshot (dirty rows + scrollback) in one call.  Also detects a
+ * DSR query in BYTES and returns the reply the caller must send back. */
+static emacs_value F_feed(emacs_env *e, ptrdiff_t nargs, emacs_value *args,
+                          void *data) {
+    (void)nargs; (void)data;
+    Session *s = session_get((int)extract_int(e, args[0]));
+    if (!s) return Qnil;
+    size_t n = 0;
+    char *bytes = extract_str_raw(e, args[1], &n);
+    if (bytes && n > 0) {
+        if (s->inlen + n > s->incap) {
+            size_t nc = s->incap ? s->incap : 8192;
+            while (nc < s->inlen + n) nc *= 2;
+            s->inbuf = realloc(s->inbuf, nc); s->incap = nc;
+        }
+        memcpy(s->inbuf + s->inlen, bytes, n);
+        s->inlen += n;
+    }
+    free(bytes);
+    drain_frames(s);
+    return poll_snapshot(e, s);
+}
 
 static void bind(emacs_env *e, const char *name, ptrdiff_t amin, ptrdiff_t amax,
                  emacs_value (*fn)(emacs_env*, ptrdiff_t, emacs_value*, void*),
@@ -628,6 +697,10 @@ int emacs_module_init(struct emacs_runtime *rt) {
     bind(e, "agentty-grid--resize", 3, 3, F_resize, "Resize the pty (cols rows).");
     bind(e, "agentty-grid--alive-p",1, 1, F_alive,  "Non-nil if the child is alive.");
     bind(e, "agentty-grid--kill",   1, 1, F_kill,   "Kill the child + free the session.");
+    /* process-driven model: Emacs owns the process, feeds us bytes */
+    bind(e, "agentty-grid--new",    2, 2, F_new,    "Create a decoder session (COLS ROWS), no pty.");
+    bind(e, "agentty-grid--feed",   2, 2, F_feed,   "Feed raw bytes; return the snapshot vector or nil.");
+    bind(e, "agentty-grid--free",   1, 1, F_kill,   "Free a decoder session (alias of kill).");
 
     emacs_value provide = e->intern(e, "provide");
     emacs_value feat = e->intern(e, "agentty-grid-module");
