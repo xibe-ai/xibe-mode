@@ -21,16 +21,45 @@
 
 (defvar agentty-theme--saved nil "Saved settings for restore.")
 
+(defun agentty-theme--branch ()
+  "Current git branch, cached per buffer (cheap modeline)."
+  (or (and (boundp 'agentty-theme--branch-cache) agentty-theme--branch-cache)
+      (setq-local agentty-theme--branch-cache
+                  (or (when-let* ((f (or buffer-file-name default-directory))
+                                  (b (ignore-errors
+                                       (car (process-lines
+                                             "git" "-C"
+                                             (file-name-directory (expand-file-name f))
+                                             "rev-parse" "--abbrev-ref" "HEAD")))))
+                        (concat " " b))   ; git-branch glyph if font has it
+                      ""))))
+
+(defun agentty-theme--breadcrumb ()
+  "Workspace-relative path of the current file (Zed's breadcrumb)."
+  (if-let* ((f buffer-file-name)
+            (root (and (boundp 'agentty-workspace-root)
+                       agentty-workspace-root)))
+      (if (string-prefix-p root (expand-file-name f))
+          (string-join (split-string (file-relative-name f root) "/") " › ")
+        (buffer-name))
+    (buffer-name)))
+
 (defun agentty-theme--mode-line ()
-  "A compact Zed-ish modeline format."
+  "A compact Zed-ish modeline: ● name › path • branch • ln:col • mode."
   '("%e" " "
-    (:eval (if (buffer-modified-p) "● " "  "))
-    mode-line-buffer-identification
+    (:eval (if (buffer-modified-p) (propertize "● " 'face 'warning) "  "))
+    (:eval (propertize (agentty-theme--breadcrumb) 'face 'mode-line-buffer-id))
+    "  "
+    (:eval (propertize (agentty-theme--branch) 'face 'shadow))
+    "  "
+    (:eval (propertize (format "%d:%d" (line-number-at-pos) (current-column))
+                       'face 'shadow))
+    "  "
+    (:eval (propertize (format-mode-line mode-name) 'face 'shadow))
     "  "
     (:eval (when (fboundp 'agentty-workspace-name)
              (when-let ((n (agentty-workspace-name)))
-               (propertize (concat "  " n) 'face 'shadow))))
-    "  " mode-name))
+               (propertize (concat " " n) 'face 'shadow))))))
 
 (defun agentty-theme-apply ()
   "Apply agentty cosmetic tweaks."

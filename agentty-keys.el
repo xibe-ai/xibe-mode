@@ -10,6 +10,9 @@
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "C-p")       #'agentty-find-file)          ; Zed: Cmd-P
     (define-key m (kbd "C-S-p")     #'agentty-palette)            ; Zed: Cmd-Shift-P
+    (define-key m (kbd "C-S-f")     #'agentty-search)             ; Zed: Cmd-Shift-F
+    (define-key m (kbd "C-S-o")     #'agentty-goto-symbol)        ; Zed: Cmd-Shift-O
+    (define-key m (kbd "C-S-b")     #'agentty-switch-buffer)      ; buffer switcher
     (define-key m (kbd "C-b")       #'agentty-explorer-toggle)    ; Zed: Cmd-B
     (define-key m (kbd "C-\\")      #'agentty-toggle)       ; agent panel
     (define-key m (kbd "C-S-e")     #'agentty-explorer-reveal)    ; reveal in tree

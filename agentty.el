@@ -38,6 +38,7 @@
 (require 'agentty-explorer)
 (require 'agentty-agent)
 (require 'agentty-nav)
+(require 'agentty-search)
 (require 'agentty-theme)
 (require 'agentty-keys)
 
