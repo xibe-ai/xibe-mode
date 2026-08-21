@@ -222,11 +222,15 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
     uint16_t rows = rd16(&r);
     uint16_t base = rd16(&r);
 
-    /* COMMIT: `rows` header carries the count of rows that scrolled into
-     * history.  Handle before the dimension check (the count is not a grid
-     * height).  Copies the top N live rows into scrollback + shifts up. */
+    /* COMMIT frames: IGNORED.  agentty's grid Commit assumes an inline
+     * scrolling model where committed rows leave the viewport permanently.
+     * Our host is a FIXED viewport (the live region always mirrors agentty's
+     * current screen, redrawn in place), so honouring commits duplicated the
+     * live rows into scrollback while agentty also kept re-rendering them ->
+     * the ghosted composer/status bar.  Scrolling through history is agentty's
+     * job (it re-renders the viewport as you scroll inside it); we just mirror
+     * whatever agentty currently shows. */
     if (type == 6 /*COMMIT*/) {
-        commit_scrollback(s, (int)rows);
         return;
     }
 
