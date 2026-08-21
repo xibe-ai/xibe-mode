@@ -262,26 +262,27 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
       (write-region line nil agentty-grid--trace t 'silent))))
 
 (defun agentty-grid--tick (buf)
-  "Poll BUF's session and paint if there's a new frame."
+  "Poll BUF's session and paint if there's a new frame.
+Wrapped so a transient paint/poll error NEVER kills the repeating timer
+(which would freeze the dock) — the error is logged and the next tick retries."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (if (and agentty-grid--handle
-               (agentty-grid--alive-p agentty-grid--handle))
-          (let ((snap (agentty-grid--poll agentty-grid--handle)))
-            (agentty-grid--log "tick: snap=%s live-triples=%s"
-                               (and snap t)
-                               (and snap (length (aref snap 6))))
-            (when snap
-              (agentty-grid--paint snap)
-              ;; This runs in a timer against a NON-Emacs fd: Emacs won't wake
-              ;; for the pty, so nothing forces a redisplay of the freshly
-              ;; painted rows.  Force one for every window showing the buffer.
-              (when (get-buffer-window buf t)
-                (redisplay))))
-        (agentty-grid--stop-timer)
-        (let ((inhibit-read-only t))
-          (goto-char (point-max))
-          (insert "\n[agentty exited]\n"))))))
+      (condition-case err
+          (if (and agentty-grid--handle
+                   (agentty-grid--alive-p agentty-grid--handle))
+              (let ((snap (agentty-grid--poll agentty-grid--handle)))
+                (when snap
+                  (agentty-grid--paint snap)
+                  ;; Timer runs against a NON-Emacs fd: Emacs won't wake for the
+                  ;; pty, so force a redisplay of the freshly painted rows.
+                  (when (get-buffer-window buf t)
+                    (redisplay))))
+            (agentty-grid--stop-timer)
+            (let ((inhibit-read-only t))
+              (goto-char (point-max))
+              (insert "\n[agentty exited]\n")))
+        (error
+         (agentty-grid--log "tick ERROR: %S" err))))))
 
 (defun agentty-grid--start-timer ()
   (unless agentty-grid--timer
@@ -311,20 +312,26 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
              (setq out (concat out (agentty-grid--key->bytes k))))
     out))
 
+(defun agentty-grid--char->string (c)
+  "Return a 1-char string for C, or nil if C isn't a valid character."
+  (and (characterp c) (string c)))
+
 (defun agentty-grid--key->bytes (k)
-  "Encode a single key event K to terminal bytes."
+  "Encode a single key event K to terminal bytes.  Never throws: any key that
+isn't a plain character or a known special key encodes to the empty string."
   (cond
    ((integerp k)
-    (let ((mods (event-modifiers k))
-          (basic (event-basic-type k)))
+    (let* ((mods (event-modifiers k))
+           (basic (event-basic-type k)))
       (cond
        ((and (memq 'control mods) (integerp basic) (<= ?a basic ?z))
         (string (- basic ?a -1)))
        ((and (memq 'control mods) (eq basic ?\ )) (string 0))
-       ((memq 'meta mods)
+       ((and (memq 'meta mods) (characterp basic))
         (concat "\e" (string basic)))
-       ((eq k 'return) "\r")
-       ((integerp k) (string k))
+       ;; a bare character (no modifiers, or shift only) -> itself
+       ((characterp k) (string k))
+       ((characterp basic) (string basic))
        (t ""))))
    ((symbolp k)
     (pcase k
