@@ -149,6 +149,17 @@ frozen scrollback; the live grid is rewritten in place from here down.")
 ;; when its text differs from what's already there.  No forced redisplay — the
 ;; filter mutates the buffer and Emacs's own redisplay coalesces the paints.
 
+(defun agentty-grid--live-line-count (base)
+  "Number of lines in the live region starting at BASE (exact, newline-based).
+`count-lines' is unreliable here: with no trailing newline it can report a
+count that makes the shrink path below trim characters off the LAST line every
+frame — which is what made the bottom border erase second by second."
+  (save-excursion
+    (goto-char base)
+    (let ((n 1))
+      (while (search-forward "\n" nil t) (setq n (1+ n)))
+      n)))
+
 (defun agentty-grid--ensure-live (rows cols)
   "Ensure the live region holds exactly ROWS lines of width COLS, in place.
 Creates the marker on first call; grows by appending blank lines and shrinks by
@@ -161,24 +172,22 @@ deleting trailing lines — never a wholesale erase (which flickers)."
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
          (base (marker-position agentty-grid--live-start))
-         (have (1+ (count-lines base (point-max))))
+         (have (agentty-grid--live-line-count base))
          (blank (make-string cols ?\s)))
     (cond
      ((< have rows)                      ; grow: append blank lines
       (goto-char (point-max))
       (dotimes (_ (- rows have))
         (insert "\n" blank)))
-     ((> have rows)                      ; shrink: drop the last (have-rows) lines
-      ;; Move to the START of the first line to drop = line index `rows`
-      ;; (0-based) within the live region, then delete its preceding newline
-      ;; through end-of-buffer.  This removes exactly the trailing lines
-      ;; WITHOUT merging row `rows-1` into anything.
+     ((> have rows)                      ; shrink: drop whole trailing LINES
+      ;; Delete from the end of line `rows-1` (0-based) to point-max, i.e. the
+      ;; newline that starts line `rows` plus everything after it.  Never
+      ;; touches the content of the last kept line.
       (goto-char base)
-      (if (zerop (forward-line rows))
-          ;; landed at BOL of line `rows`: delete from the newline before it
-          (delete-region (max base (1- (point))) (point-max))
-        ;; fewer lines than expected already — nothing to shrink
-        nil)))))
+      (when (zerop (forward-line (1- rows)))
+        (end-of-line)
+        (when (< (point) (point-max))
+          (delete-region (point) (point-max))))))))
 
 (defun agentty-grid--append-scrollback (scroll)
   "Append committed SCROLL rows ([TEXT RUNS] pairs) before the live marker."

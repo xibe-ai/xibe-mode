@@ -325,11 +325,19 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
                 cell->ch = cp ? cp : ' ';
                 cell->style = style;
                 cell->width = (uint8_t)wcw;
-                /* a wide glyph's trailing column is a blank continuation that
-                 * carries the SAME style (so a bg fill doesn't break at it) */
                 if (wcw == 2 && x + 1 < s->cols) {
+                    /* a wide glyph's trailing column: blank continuation that
+                     * carries the SAME style (so a bg fill doesn't break) */
                     Cell *t = &s->grid[y * s->cols + x + 1];
                     t->ch = 0; t->style = style; t->width = 0;
+                } else if (wcw == 1 && x + 1 < s->cols) {
+                    /* We just wrote a NARROW cell here.  If the next column is
+                     * still flagged as a continuation from a wide glyph that
+                     * used to live at x, that flag is now orphaned — clear it,
+                     * else render_row would skip that column forever and the
+                     * row would lose a cell on every frame. */
+                    Cell *t = &s->grid[y * s->cols + x + 1];
+                    if (t->width == 0) { t->width = 1; if (t->ch == 0) t->ch = ' '; }
                 }
                 mark_dirty(s, y);
             }
@@ -612,13 +620,18 @@ static void render_row(emacs_env *e, Session *s, const Cell *cells,
     size_t tp = 0;
     int char_pos = 0, nruns = 0, x = 0;
     emacs_value runs[4096];
+    /* A cell is a wide-glyph CONTINUATION only if the cell BEFORE it is a wide
+     * lead (width==2).  Testing cells[x].width==0 alone is unsafe: a stale 0
+     * left by an earlier wide glyph whose lead was later overwritten by a
+     * normal char would make us skip that column forever, eating one cell off
+     * the row every frame (the "row erases second by second" bug). */
+#define AG_IS_CONT(i) ((i) > 0 && cells[(i) - 1].width == 2 && cells[(i)].width == 0)
     while (x < s->cols) {
-        /* skip a wide glyph's trailing continuation column */
-        if (cells[x].width == 0) { ++x; continue; }
+        if (AG_IS_CONT(x)) { ++x; continue; }
         uint16_t st = cells[x].style;
         int beg = char_pos, rx = x;
         while (rx < s->cols) {
-            if (cells[rx].width == 0) { ++rx; continue; }  /* continuation */
+            if (AG_IS_CONT(rx)) { ++rx; continue; }
             if (cells[rx].style != st) break;
             uint32_t cp = cells[rx].ch;
             if (cp == 0) cp = ' ';
@@ -640,6 +653,7 @@ static void render_row(emacs_env *e, Session *s, const Cell *cells,
         }
         x = rx;
     }
+#undef AG_IS_CONT
     *out_text = make_str(e, rowbuf, tp);
     *out_runs = e->funcall(e, e->intern(e, "vector"), nruns, runs);
 }
