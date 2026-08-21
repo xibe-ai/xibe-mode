@@ -41,8 +41,10 @@ int plugin_is_GPL_compatible;
 /* ------------------------------------------------------------------ model -- */
 
 typedef struct {
-    uint32_t ch;        /* codepoint (0 == space) */
+    uint32_t ch;        /* codepoint (0 == space); for a wide glyph's trailing
+                         * column this is 0 and width is 0 (continuation) */
     uint16_t style;     /* style id (index into the style cache) */
+    uint8_t  width;     /* display columns: 1 normal, 2 wide lead, 0 trailing */
 } Cell;
 
 typedef struct {
@@ -115,7 +117,7 @@ static void grid_alloc(Session *s, int cols, int rows) {
     if (rows < 1) rows = 1;
     int cols_changed = (cols != s->cols);
     Cell *g = calloc((size_t)cols * rows, sizeof(Cell));
-    for (int i = 0; i < cols * rows; ++i) g[i].ch = ' ';
+    for (int i = 0; i < cols * rows; ++i) { g[i].ch = ' '; g[i].width = 1; }
     free(s->grid);
     s->grid = g;
     free(s->dirty);
@@ -135,6 +137,38 @@ static void grid_alloc(Session *s, int cols, int rows) {
 /* Mark row y dirty (bounds-checked). */
 static void mark_dirty(Session *s, int y) {
     if (s->dirty && y >= 0 && y < s->rows) s->dirty[y] = 1;
+}
+
+/* Display width of a codepoint in terminal columns: 0 (combining), 2 (wide/
+ * fullwidth CJK + emoji), or 1.  Mirrors the wcwidth ranges maya uses so the
+ * host's column model matches the emitter's exactly (a mismatch shifts every
+ * cell after a wide glyph -> style/colour leak). */
+static int cp_width(uint32_t c) {
+    if (c == 0) return 0;
+    if (c < 0x20 || (c >= 0x7f && c < 0xa0)) return 0;   /* control */
+    /* zero-width: combining marks, ZWJ/ZWSP, variation selectors */
+    if ((c >= 0x0300 && c <= 0x036f) ||
+        (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0xfe00 && c <= 0xfe0f) ||
+        (c >= 0x1ab0 && c <= 0x1aff) ||
+        (c >= 0x1dc0 && c <= 0x1dff) ||
+        c == 0x00ad) return 0;
+    /* wide (East-Asian Wide/Fullwidth + common emoji blocks) */
+    if ((c >= 0x1100 && c <= 0x115f) ||   /* Hangul Jamo */
+        (c >= 0x2e80 && c <= 0x303e) ||   /* CJK radicals, Kangxi */
+        (c >= 0x3041 && c <= 0x33ff) ||   /* Hiragana .. CJK symbols */
+        (c >= 0x3400 && c <= 0x4dbf) ||   /* CJK Ext A */
+        (c >= 0x4e00 && c <= 0x9fff) ||   /* CJK Unified */
+        (c >= 0xa000 && c <= 0xa4cf) ||   /* Yi */
+        (c >= 0xac00 && c <= 0xd7a3) ||   /* Hangul syllables */
+        (c >= 0xf900 && c <= 0xfaff) ||   /* CJK compat */
+        (c >= 0xfe30 && c <= 0xfe4f) ||   /* CJK compat forms */
+        (c >= 0xff00 && c <= 0xff60) ||   /* fullwidth forms */
+        (c >= 0xffe0 && c <= 0xffe6) ||
+        (c >= 0x1f300 && c <= 0x1faff) ||  /* emoji + symbols */
+        (c >= 0x20000 && c <= 0x3fffd))    /* CJK Ext B+ */
+        return 2;
+    return 1;
 }
 
 /* COMMIT: the top n rows scrolled into history.  Copy them into the scrollback
@@ -212,7 +246,9 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
         if (type == 2) { s->full_repaint = 1; return; }
     }
     if (type == 4 /*CLEAR*/) {
-        for (int i = 0; i < s->cols * s->rows; ++i){ s->grid[i].ch=' '; s->grid[i].style=0; }
+        for (int i = 0; i < s->cols * s->rows; ++i){
+            s->grid[i].ch=' '; s->grid[i].style=0; s->grid[i].width=1;
+        }
         s->full_repaint = 1; return;
     }
     if (type == 5 /*BELL*/) { return; }
@@ -233,7 +269,11 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
         }
     }
 
-    /* Cell runs. */
+    /* Cell runs.  `col` is a COLUMN; `len` counts CODEPOINTS.  A wide glyph is
+     * one codepoint spanning 2 columns, so we advance x by the glyph's display
+     * width (not 1) and mark the trailing column a continuation (width 0).
+     * Getting this exactly right is what stops style/colour from leaking into
+     * the cell after a wide glyph. */
     uint16_t nruns = rd16(&r);
     for (int k = 0; k < nruns && r.ok; ++k) {
         uint16_t row = rd16(&r);
@@ -252,13 +292,22 @@ static void apply_frame(Session *s, const unsigned char *payload, size_t len) {
                 cp = lead & (0xFF >> (nb + 1));
                 for (int b = 1; b < nb; ++b) cp = (cp << 6) | (rd8(&r) & 0x3F);
             }
+            int wcw = cp_width(cp);
+            if (wcw == 0) wcw = 1;               /* combining -> occupy 1 cell */
             if (y >= 0 && y < s->rows && x >= 0 && x < s->cols) {
                 Cell *cell = &s->grid[y * s->cols + x];
                 cell->ch = cp ? cp : ' ';
                 cell->style = style;
+                cell->width = (uint8_t)wcw;
+                /* a wide glyph's trailing column is a blank continuation that
+                 * carries the SAME style (so a bg fill doesn't break at it) */
+                if (wcw == 2 && x + 1 < s->cols) {
+                    Cell *t = &s->grid[y * s->cols + x + 1];
+                    t->ch = 0; t->style = style; t->width = 0;
+                }
                 mark_dirty(s, y);
             }
-            ++x;
+            x += wcw;
         }
     }
 
@@ -528,16 +577,25 @@ static emacs_value color_to_lisp(emacs_env *e, GColor c) {
 
 /* Render one grid ROW (cells[0..cols)) into an Emacs [TEXT RUNS] pair, where
  * RUNS are row-local (BEG END FG BG ATTRS).  rowbuf must hold cols*4+4 bytes. */
+/* Render one grid ROW into an Emacs [TEXT RUNS] pair.  RUNS are in CHARACTER
+ * positions (one char per codepoint) to match Emacs's buffer model: a wide
+ * glyph is one character that Emacs draws 2 columns wide, and its trailing
+ * continuation cell (width 0) is skipped here.  rowbuf must hold cols*4+4. */
 static void render_row(emacs_env *e, Session *s, const Cell *cells,
                        char *rowbuf, emacs_value *out_text, emacs_value *out_runs) {
     size_t tp = 0;
     int char_pos = 0, nruns = 0, x = 0;
     emacs_value runs[4096];
     while (x < s->cols) {
+        /* skip a wide glyph's trailing continuation column */
+        if (cells[x].width == 0) { ++x; continue; }
         uint16_t st = cells[x].style;
         int beg = char_pos, rx = x;
-        while (rx < s->cols && cells[rx].style == st) {
+        while (rx < s->cols) {
+            if (cells[rx].width == 0) { ++rx; continue; }  /* continuation */
+            if (cells[rx].style != st) break;
             uint32_t cp = cells[rx].ch;
+            if (cp == 0) cp = ' ';
             if (cp < 0x80) rowbuf[tp++] = (char)cp;
             else if (cp < 0x800) { rowbuf[tp++]=(char)(0xC0|(cp>>6)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }
             else if (cp < 0x10000){ rowbuf[tp++]=(char)(0xE0|(cp>>12)); rowbuf[tp++]=(char)(0x80|((cp>>6)&0x3F)); rowbuf[tp++]=(char)(0x80|(cp&0x3F)); }

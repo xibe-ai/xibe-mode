@@ -215,25 +215,23 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
     (let ((base (marker-position agentty-grid--live-start)))
       (cl-loop for entry across live do
                (let* ((rownum (aref entry 0))
-                      (raw    (aref entry 1))
-                      (runs   (aref entry 2))
-                      ;; Pad/truncate to EXACTLY cols so every line is the same
-                      ;; width — the buffer stays a perfect cols×rows grid and
-                      ;; row/line addressing can never drift (that drift was the
-                      ;; last-row corruption during streaming).
-                      (text   (let ((n (length raw)))
-                                (cond ((= n cols) raw)
-                                      ((< n cols) (concat raw (make-string (- cols n) ?\s)))
-                                      (t (substring raw 0 cols))))))
+                      (text   (aref entry 1))
+                      (runs   (aref entry 2)))
                  (goto-char base)
                  (when (zerop (forward-line rownum))
                    (let* ((bol (point)) (eol (line-end-position))
                           (old (buffer-substring-no-properties bol eol)))
-                     (unless (string= old text)
+                     ;; The module only sends a row when it's DIRTY, so its
+                     ;; faces may have changed even if the text didn't (e.g. the
+                     ;; cursor cell's style moving as you type).  Rewrite text
+                     ;; only when it differs, but ALWAYS clear + reapply faces
+                     ;; so a moved cursor/highlight never leaves a stale colour.
+                     (if (string= old text)
+                         (set-text-properties bol eol nil)   ; clear old faces
                        (delete-region bol eol)
                        (goto-char bol)
-                       (insert text)
-                       (agentty-grid--apply-runs bol (point) runs))))))
+                       (insert text))
+                     (agentty-grid--apply-runs bol (line-end-position) runs)))))
       ;; 4. Cursor position within the live region.
       (goto-char base)
       (when (zerop (forward-line crow))
