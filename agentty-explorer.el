@@ -44,6 +44,12 @@
   "Git-untracked entries." :group 'agentty)
 (defface agentty-explorer-ignored '((t :inherit shadow))
   "Dotfiles and other de-emphasized entries." :group 'agentty)
+(defface agentty-explorer-hover
+  '((((background dark))  :background "#2a2a2a")
+    (((background light)) :background "#e8e8e8"))
+  "Subtle hover highlight for tree entries (calmer than `highlight')."
+  :group 'agentty)
+
 (defface agentty-explorer-root
   '((t :inherit mode-line-emphasis :weight bold))
   "Workspace header." :group 'agentty)
@@ -179,21 +185,22 @@
          (name-col (+ (* 2 depth) 2))
          (label (propertize (concat name (if dirp "/" ""))
                             'face (agentty-explorer--face-for abs dirp))))
-    ;; mouse-face on chevron+label ONLY — not the indent, not the newline.
-    ;; A row-wide span (old code) highlights to the window edge on hover,
-    ;; which reads as "the whole pane is selected".  follow-link makes a
-    ;; single mouse-1 a real click (Emacs's canonical clickable-text
-    ;; protocol; without it mouse-1 is drag-region and clicks feel dead).
+    ;; mouse-face on chevron+label ONLY — the outer propertize below must
+    ;; NOT carry mouse-face: it spans the whole row INCLUDING the newline,
+    ;; and Emacs merges contiguous equal mouse-face regions — every row
+    ;; joined through its newline = the ENTIRE TREE lighting up as one
+    ;; hover zone.  A subtle dedicated face + hand pointer, not the loud
+    ;; default `highlight'.  follow-link makes single mouse-1 a click.
     (propertize (concat indent
                         (propertize (concat chevron label)
-                                    'mouse-face 'highlight
+                                    'mouse-face 'agentty-explorer-hover
+                                    'pointer 'hand
                                     'follow-link t)
                         "\n")
                 'agentty-path abs
                 'agentty-dir dirp
                 'agentty-depth depth
                 'agentty-name-col name-col
-                'mouse-face 'highlight
                 'help-echo (abbreviate-file-name abs))))
 
 (defun agentty-explorer--insert-subtree (dir depth)
