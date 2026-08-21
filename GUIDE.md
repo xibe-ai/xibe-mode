@@ -149,9 +149,10 @@ Explorer, finder, search, and the agent all re-scope to it.
 (setq agentty-tabs t
       agentty-minimal-modeline t
       agentty-block-cursor t
+      agentty-ui-font-scale 0.9          ; whole UI font size (1.0 = off)
       agentty-lines-relative t
       agentty-editor-truncate-lines t   ; no line wrap in editor buffers
-      agentty-editor-text-scale -1)     ; editor font one step smaller (0 = off)
+      agentty-editor-text-scale 0)      ; EXTRA editor-only step on top of UI scale
 
 ;; Search
 (setq agentty-search-rg-args '("--smart-case" "--hidden" "--glob" "!.git/"))

@@ -34,11 +34,12 @@ wrapping — the code-editor default.  Applies to the same buffers that get
 smart line numbers, so the docks are unaffected."
   :type 'boolean :group 'agentty-lines)
 
-(defcustom agentty-editor-text-scale -1
-  "Text-scale step applied to editor (middle-area) buffers.
-Each step is `text-scale-mode-step' of the frame font (default -1 = one
-step smaller).  0 leaves the font untouched.  Applies only to editable
-middle-area buffers, not the Explorer / agentty docks."
+(defcustom agentty-editor-text-scale 0
+  "Extra text-scale step for editor (middle-area) buffers, on TOP of the
+frame-wide `agentty-ui-font-scale'.  0 = editor matches the rest of the UI
+(the default now that the whole UI is scaled uniformly).  Set to -1 for an
+editor that is one further step smaller than the docks.  Applies only to
+editable middle-area buffers, not the Explorer / agentty docks."
   :type 'integer :group 'agentty-lines)
 
 (defcustom agentty-lines-exclude-modes

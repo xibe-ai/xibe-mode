@@ -23,6 +23,13 @@
   "When non-nil, use a solid block cursor (the Zed/terminal look)."
   :type 'boolean :group 'agentty)
 
+(defcustom agentty-ui-font-scale 0.9
+  "Scale factor for the WHOLE UI font, applied frame-wide by `agentty-mode'.
+1.0 leaves the font untouched; 0.9 is one step smaller.  Because every
+window inherits the `default' face, this shrinks the editor, the Explorer,
+the agentty dock, and the minibuffer uniformly.  Reverted on mode off."
+  :type 'number :group 'agentty)
+
 ;;;; tabs (Zed look) -----------------------------------------------------------
 
 (defun agentty-theme--shade (hex delta)
@@ -133,7 +140,18 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
     (setq agentty-theme--saved
           (list :tab-line global-tab-line-mode
                 :ml (default-value 'mode-line-format)
-                :cursor (default-value 'cursor-type))))
+                :cursor (default-value 'cursor-type)
+                :font-height (face-attribute 'default :height nil t))))
+  ;; Whole-UI font size: scale the `default' face height once, frame-wide.
+  ;; Every window/dock inherits `default', so this shrinks the editor, the
+  ;; Explorer, the agentty pane and the minibuffer together.  Guarded so a
+  ;; scale of 1.0 (or a non-integer saved height) is a no-op.
+  (let ((base (plist-get agentty-theme--saved :font-height)))
+    (when (and (numberp agentty-ui-font-scale)
+               (/= agentty-ui-font-scale 1.0)
+               (integerp base) (> base 0))
+      (set-face-attribute 'default nil
+                          :height (max 1 (round (* base agentty-ui-font-scale))))))
   (when (and agentty-tabs (fboundp 'global-tab-line-mode))
     (global-tab-line-mode 1)
     (agentty-theme--style-tabs))
@@ -172,6 +190,10 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
       (global-tab-line-mode (if (plist-get agentty-theme--saved :tab-line) 1 -1)))
     (setq-default mode-line-format (plist-get agentty-theme--saved :ml))
     (setq-default cursor-type (or (plist-get agentty-theme--saved :cursor) t))
+    ;; restore the original whole-UI font height
+    (let ((h (plist-get agentty-theme--saved :font-height)))
+      (when (integerp h)
+        (set-face-attribute 'default nil :height h)))
     (setq agentty-theme--saved nil)))
 
 (provide 'agentty-theme)
