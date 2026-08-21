@@ -232,15 +232,17 @@ SNAP = [COLS ROWS CROW CCOL CVIS FULL LIVE SCROLL]."
                        (goto-char bol)
                        (insert text))
                      (agentty-grid--apply-runs bol (line-end-position) runs)))))
-      ;; 4. Cursor position within the live region.
-      (goto-char base)
-      (when (zerop (forward-line crow))
-        (forward-char (min ccol (max 0 (- (line-end-position) (point)))))
-        (setq cursor-type (if (zerop cvis) nil 'box))
-        ;; keep every window's point on the cursor without forcing a redisplay
-        (let ((pt (point)))
-          (dolist (win (get-buffer-window-list (current-buffer) nil t))
-            (set-window-point win pt)))))))
+      ;; 4. agentty draws its OWN cursor as a styled cell (the block in the
+      ;;    composer), and the grid cursor field is intentionally invisible.  So
+      ;;    HIDE Emacs's cursor and DON'T chase the reported row — moving point
+      ;;    to a trailing blank row (agentty reports crow = term_h-1) put the
+      ;;    Emacs cursor on an empty line and made its last row appear to erase.
+      (setq cursor-type nil)
+      (ignore crow ccol cvis))
+    ;; Keep the viewport anchored at the top of the buffer (the live region
+    ;; starts there) so the window never scrolls the grid out of view.
+    (dolist (win (get-buffer-window-list (current-buffer) nil t))
+      (set-window-start win (point-min) t))))
 
 (defvar agentty-grid--trace nil
   "When non-nil, append a diagnostic line per paint to this file path.")
