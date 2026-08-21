@@ -137,7 +137,10 @@ one repaint is the main smoothness win."
         agentty-grid--style (make-vector rows nil)
         agentty-grid--painted (make-vector rows nil))
   (dotimes (y rows)
-    (aset agentty-grid--text y (make-string cols ?\s))
+    ;; string-to-multibyte: rows are mutated in place with aset, and agentty
+    ;; sends non-ASCII glyphs (box drawing, arrows, block art).  A unibyte
+    ;; row would raise args-out-of-range the moment one lands in it.
+    (aset agentty-grid--text y (string-to-multibyte (make-string cols ?\s)))
     (aset agentty-grid--style y (make-vector cols 0))))
 
 (defun agentty-grid--apply-frame (s beg end)
@@ -161,7 +164,8 @@ one repaint is the main smoothness win."
             (agentty-grid--alloc (max 1 cols) (max 1 r))))
         (when (= type 4)                ; Clear
           (dotimes (y agentty-grid--rows)
-            (aset agentty-grid--text y (make-string agentty-grid--cols ?\s))
+            (aset agentty-grid--text y
+                  (string-to-multibyte (make-string agentty-grid--cols ?\s)))
             (fillarray (aref agentty-grid--style y) 0))
           (setq agentty-grid--changed t))
         (unless (= type 2)              ; Resize carries no runs
@@ -189,41 +193,67 @@ one repaint is the main smoothness win."
                          (len (agentty-grid--u16 s (+ p 4)))
                          (sty (agentty-grid--u16 s (+ p 6)))
                          (bp  (+ p 8))
-                         (blen (agentty-grid--utf8-span s bp len))
                          (y (+ base row)))
-                    (when (and (>= y 0) (< y agentty-grid--rows)
-                               (>= col 0) (< col agentty-grid--cols))
-                      (let* ((txt (decode-coding-string
-                                   (substring s bp (+ bp blen)) 'utf-8 t))
-                             (row-text (aref agentty-grid--text y))
-                             (row-sty  (aref agentty-grid--style y))
-                             (n (min (length txt) (- agentty-grid--cols col))))
-                        (aset agentty-grid--text y
-                              (concat (substring row-text 0 col)
-                                      (substring txt 0 n)
-                                      (substring row-text (+ col n))))
-                        (dotimes (i n) (aset row-sty (+ col i) sty))
-                        (setq agentty-grid--changed t)))
-                    (setq p (+ bp blen)))))))))))))
+                    ;; Decode the run's UTF-8 INLINE, writing each codepoint
+                    ;; straight into the row.  Avoids the substring +
+                    ;; decode-coding-string pair we used to allocate per run
+                    ;; (hundreds per frame) — that dominated decode time.
+                    (if (and (>= y 0) (< y agentty-grid--rows)
+                             (>= col 0) (< col agentty-grid--cols))
+                        (let ((row-text (aref agentty-grid--text y))
+                              (row-sty  (aref agentty-grid--style y))
+                              (q bp) (x col) (i 0)
+                              (limit agentty-grid--cols))
+                          (while (< i len)
+                            (let* ((b (aref s q)) cp)
+                              (cond
+                               ((< b #x80) (setq cp b q (1+ q)))
+                               ((< b #xE0)
+                                (setq cp (logior (ash (logand b #x1F) 6)
+                                                 (logand (aref s (1+ q)) #x3F))
+                                      q (+ q 2)))
+                               ((< b #xF0)
+                                (setq cp (logior (ash (logand b #x0F) 12)
+                                                 (ash (logand (aref s (+ q 1)) #x3F) 6)
+                                                 (logand (aref s (+ q 2)) #x3F))
+                                      q (+ q 3)))
+                               (t
+                                (setq cp (logior (ash (logand b #x07) 18)
+                                                 (ash (logand (aref s (+ q 1)) #x3F) 12)
+                                                 (ash (logand (aref s (+ q 2)) #x3F) 6)
+                                                 (logand (aref s (+ q 3)) #x3F))
+                                      q (+ q 4))))
+                              (when (< x limit)
+                                (aset row-text x cp)
+                                (aset row-sty  x sty))
+                              (setq x (1+ x) i (1+ i))))
+                          (setq agentty-grid--changed t)
+                          (setq p q))
+                      ;; row/col out of range: still must skip the run's bytes
+                                            (setq p (+ bp (agentty-grid--utf8-span s bp len)))))))))))))))
+
+(defconst agentty-grid--apc-start "\e_G" "APC grid-frame introducer.")
+(defconst agentty-grid--apc-end "\e\\" "APC string terminator.")
 
 (defun agentty-grid--feed (bytes)
-  "Accumulate BYTES and apply every complete APC grid frame in them."
-  (setq agentty-grid--acc (concat agentty-grid--acc bytes))
-  (let ((s agentty-grid--acc) (i 0) (consumed 0) (n (length agentty-grid--acc)))
-    (while (< i n)
-      (if (and (< (+ i 2) n)
-               (= (aref s i) #x1b) (= (aref s (1+ i)) ?_) (= (aref s (+ i 2)) ?G))
-          ;; find the ESC \ terminator
-          (let ((j (+ i 3)) (stop nil))
-            (while (and (not stop) (< (1+ j) n))
-              (if (and (= (aref s j) #x1b) (= (aref s (1+ j)) ?\\)) (setq stop j)
-                (setq j (1+ j))))
-            (if stop
-                (progn (agentty-grid--apply-frame s (+ i 3) stop)
-                       (setq i (+ stop 2) consumed i))
-              (setq i n)))            ; incomplete frame: keep for next chunk
-        (setq i (1+ i))))
-    (setq agentty-grid--acc (substring agentty-grid--acc (min consumed n)))))
+  "Accumulate BYTES and apply every complete APC grid frame in them.
+Uses `string-search' (C-level) to find the frame delimiters instead of
+scanning byte-by-byte in Lisp — that scan dominated decode time."
+  (setq agentty-grid--acc
+        (if (= 0 (length agentty-grid--acc)) bytes
+          (concat agentty-grid--acc bytes)))
+  (let ((s agentty-grid--acc) (i 0) (consumed 0))
+    (catch 'done
+      (while t
+        (let ((start (string-search agentty-grid--apc-start s i)))
+          (unless start (throw 'done nil))
+          (let ((stop (string-search agentty-grid--apc-end s (+ start 3))))
+            (unless stop (setq i start) (throw 'done nil)) ; partial frame
+            (agentty-grid--apply-frame s (+ start 3) stop)
+            (setq i (+ stop 2) consumed i)))))
+    ;; keep only the unconsumed tail (usually empty)
+    (setq agentty-grid--acc
+          (if (= consumed (length s)) "" (substring s consumed)))))
 
 ;;;; rendering -----------------------------------------------------------------
 
@@ -251,7 +281,10 @@ one repaint is the main smoothness win."
         (dotimes (y rows)
           (let ((new (aref agentty-grid--text y)))
             (unless (equal new (aref agentty-grid--painted y))
-              (aset agentty-grid--painted y new)
+              ;; copy-sequence: row strings are mutated IN PLACE by the decoder,
+              ;; so storing the live object here would make every later compare
+              ;; trivially equal and nothing would ever repaint.
+              (aset agentty-grid--painted y (copy-sequence new))
               (let ((bol (line-beginning-position)))
                 (delete-region bol (line-end-position))
                 (goto-char bol)
