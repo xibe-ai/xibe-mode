@@ -202,19 +202,31 @@ they stopped, the app's render loop went quiet."
         (insert "\n") (setq have (1+ have)))
       (when (< have n) (insert (make-string (- n have) ?\n))))))
 
+(defvar-local agentty-grid--cur-row nil
+  "Row the point's line corresponds to, DURING a replay batch only.
+Lets consecutive ops hop relatively (O(Δrow), usually 1) instead of
+walking from home every op (O(row) — hundreds of lines per op for
+frames deep in the live region).  Structure edits (resize/clear/commit)
+invalidate it; patches never add/remove newlines so it stays exact.")
+
 (defun agentty-grid--goto-line (row)
   "Move point to the start of live-region line ROW (0-based), creating it.
-O(row walk), no line counting: `forward-line' reports the shortfall and we
-pad exactly that many newlines.  (The old version ran `count-lines' over the
-whole live region for EVERY op — quadratic over a long streamed turn.)"
-  (goto-char (agentty-grid--home-pos))
-  (let ((short (forward-line row)))
+Uses the batch row cursor for a relative hop when valid; falls back to
+an absolute walk from home.  `forward-line' reports the shortfall and
+we pad exactly that many newlines — no line counting."
+  (let ((short
+         (if (and agentty-grid--cur-row (>= row agentty-grid--cur-row))
+             (progn (beginning-of-line)
+                    (forward-line (- row agentty-grid--cur-row)))
+           (goto-char (agentty-grid--home-pos))
+           (forward-line row))))
     (when (> short 0)
       (goto-char (point-max))
       (unless (bolp) (insert "\n") (setq short (1- short)))
       (insert (make-string short ?\n))
       (forward-line (- short)))
-    (beginning-of-line)))
+    (beginning-of-line)
+    (setq agentty-grid--cur-row row)))
 
 (defun agentty-grid--patch (row col text face)
   "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE."
@@ -277,6 +289,7 @@ boundary stays anchored to text that will never change again."
 
 (defun agentty-grid--replay (ops)
   "Apply the C decoder's OPS to the buffer."
+  (setq agentty-grid--cur-row nil)      ; fresh batch → fresh row cursor
   (cl-loop for op across ops do
     (let ((head (aref op 0)))
       (cond
@@ -285,9 +298,15 @@ boundary stays anchored to text that will never change again."
                               (let ((tri (aref op 3)))
                                 (and tri (agentty-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
-       ((equal head "resize") (agentty-grid--resize (aref op 1)))
-       ((equal head "clear")  (agentty-grid--clear))
-       ((equal head "commit") (agentty-grid--commit (aref op 1)))))))
+       ((equal head "resize")
+        (setq agentty-grid--cur-row nil)
+        (agentty-grid--resize (aref op 1)))
+       ((equal head "clear")
+        (setq agentty-grid--cur-row nil)
+        (agentty-grid--clear))
+       ((equal head "commit")
+        (setq agentty-grid--cur-row nil)
+        (agentty-grid--commit (aref op 1)))))))
 
 ;;;; process -------------------------------------------------------------------
 
@@ -333,6 +352,11 @@ at the end (bottom visible) but whose point stopped shy of point-max
 (wheel scrolls park point on the last visible line, not at the end)."
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
+         ;; GC-quiet batches: a replay allocates strings/faces per run; a GC
+         ;; pause landing mid-batch is a dropped frame.  Raise the threshold
+         ;; for the batch's duration — collections still happen, just
+         ;; between frames instead of inside one.
+         (gc-cons-threshold (* 64 1024 1024))
          (old-max (point-max))
          ;; TAIL TEST, two arms:
          ;;   KEEP-ATTACHED: window-point at/past the old end — robust while
@@ -532,6 +556,23 @@ at the end (bottom visible) but whose point stopped shy of point-max
               show-trailing-whitespace nil
               cursor-type nil            ; agentty draws its own caret cell
               global-hl-line-mode nil)
+  ;; ── REDISPLAY SPEED PACK ── the panel is a dense, wide, heavily-faced
+  ;; grid; these are the documented big wins for exactly that shape:
+  ;; • bidi: every redisplay scans each line for RTL chars and bracket
+  ;;   pairs.  A terminal grid is LTR by contract — pinning the direction
+  ;;   and disabling BPA removes the scan from EVERY line of EVERY frame
+  ;;   (same tuning vterm/so-long recommend; often the single largest
+  ;;   redisplay win for dense buffers).
+  (setq-local bidi-paragraph-direction 'left-to-right
+              bidi-inhibit-bpa t)
+  ;; • font-lock: faces come pre-computed from the wire; fontification
+  ;;   machinery is pure overhead here.
+  (when (bound-and-true-p font-lock-mode) (font-lock-mode -1))
+  (setq-local font-lock-defaults nil)
+  ;; • glyph-heavy frames (box drawing, blocks, emoji) can trigger font
+  ;;   cache compaction mid-redisplay — a global but safe-to-set knob that
+  ;;   trades a little memory for never stalling a frame on it.
+  (setq inhibit-compacting-font-caches t)
   ;; A terminal surface has no line numbers (they also add per-line redisplay
   ;; cost on a buffer that is patched thousands of times per turn).
   (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
