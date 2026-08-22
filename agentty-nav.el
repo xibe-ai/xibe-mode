@@ -19,19 +19,25 @@
   "Max files scanned for the fuzzy file finder." :type 'integer :group 'agentty)
 
 (defun agentty-nav--files (root)
-  "Workspace files under ROOT, project-aware, capped."
-  (let ((pr (project-current nil root)))
-    (if pr
-        (project-files pr)
-      ;; fallback: a bounded recursive walk honouring the Explorer ignores
-      (let ((default-directory root))
-        (split-string
-         (with-output-to-string
-           (ignore-errors
-             (call-process "git" nil standard-output nil
-                           "-C" root "ls-files" "--cached" "--others"
-                           "--exclude-standard")))
-         "\n" t)))))
+  "Workspace files under ROOT, project-aware, capped at `agentty-find-file-limit'."
+  (let* ((pr (project-current nil root))
+         (files
+          (if pr
+              (project-files pr)
+            ;; fallback: a bounded recursive walk honouring the Explorer ignores
+            (let ((default-directory root))
+              (split-string
+               (with-output-to-string
+                 (ignore-errors
+                   (call-process "git" nil standard-output nil
+                                 "-C" root "ls-files" "--cached" "--others"
+                                 "--exclude-standard")))
+               "\n" t)))))
+    ;; honour the cap the finder promises, whichever source produced the list
+    (if (and (integerp agentty-find-file-limit)
+             (> (length files) agentty-find-file-limit))
+        (seq-take files agentty-find-file-limit)
+      files)))
 
 (defun agentty-find-file ()
   "Fuzzy-find a file in the workspace and open it (Zed's C-p).

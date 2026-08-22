@@ -82,54 +82,67 @@
 
 ;;;; git status (async) --------------------------------------------------------
 
+(defun agentty-explorer--parse-git-z (text root)
+  "Parse NUL-delimited `git status --porcelain -z' TEXT under ROOT.
+Return a hash mapping each dirty path (and its ancestor dirs) to a
+state symbol (`untracked' or `modified').  -z output is neither quoted
+nor escaped, so paths are taken verbatim."
+  (let ((tbl (make-hash-table :test 'equal)))
+    (dolist (rec (split-string text "\0" t))
+      ;; a valid record is "XY PATH" (space at index 2); a rename's trailing
+      ;; bare orig-path token lacks that space and is skipped.
+      (let* ((xy    (and (> (length rec) 3)
+                         (eq (aref rec 2) ?\s)
+                         (substring rec 0 2)))
+             (state (and xy (if (string-prefix-p "??" rec) 'untracked 'modified)))
+             (rel   (and state (substring rec 3)))
+             (path  (and rel (expand-file-name rel root))))
+        (when path
+          (puthash (directory-file-name path) state tbl)
+          ;; ancestors inherit the strongest child state
+          (let ((d (file-name-directory path)))
+            (while (and d (string-prefix-p root d)
+                        (> (length d) (length root)))
+              (let ((key (directory-file-name d)))
+                (unless (eq (gethash key tbl) 'modified)
+                  (puthash key state tbl)))
+              (setq d (file-name-directory (directory-file-name d))))))))
+    tbl))
+
 (defun agentty-explorer--git-refresh (root)
   "Start an async git-status collection for ROOT; repaint colors on arrival."
   (when (process-live-p agentty-explorer--git-proc)
     (kill-process agentty-explorer--git-proc))
+  (setq agentty-explorer--git-proc nil)
   (when (file-directory-p (expand-file-name ".git" root))
     (let ((buf (current-buffer))
-          (out (generate-new-buffer " *agentty-git*")))
+          (out (generate-new-buffer " *agentty-git*"))
+          (default-directory root))     ; captured by make-process as the cwd
       (setq agentty-explorer--git-proc
             (make-process
              :name "agentty-explorer-git" :buffer out :noquery t
-             :command '("git" "status" "--porcelain" "-uall")
+             :command (list "git" "-C" root "status" "--porcelain" "-z" "-uall")
              :sentinel
              (lambda (proc _ev)
-               (when (and (eq (process-status proc) 'exit)
-                          (buffer-live-p buf))
-                 (let ((tbl (make-hash-table :test 'equal)))
-                   (when (zerop (process-exit-status proc))
-                     (with-current-buffer (process-buffer proc)
-                       (goto-char (point-min))
-                       (while (not (eobp))
-                         (let* ((line (buffer-substring-no-properties
-                                       (line-beginning-position)
-                                       (line-end-position)))
-                                (state (and (> (length line) 3)
-                                            (if (string-prefix-p "??" line)
-                                                'untracked 'modified)))
-                                (path (and state
-                                           (expand-file-name
-                                            (string-trim (substring line 3)
-                                                         "\"" "\"")
-                                            root))))
-                           (when path
-                             (puthash (directory-file-name path) state tbl)
-                             ;; ancestors inherit the strongest child state
-                             (let ((d (file-name-directory path)))
-                               (while (and d (string-prefix-p root d)
-                                           (> (length d) (length root)))
-                                 (let ((key (directory-file-name d)))
-                                   (unless (eq (gethash key tbl) 'modified)
-                                     (puthash key state tbl)))
-                                 (setq d (file-name-directory
-                                          (directory-file-name d)))))))
-                         (forward-line 1))))
-                   (kill-buffer (process-buffer proc))
-                   (with-current-buffer buf
-                     (setq agentty-explorer--git tbl)
-                     (agentty-explorer--repaint-faces)))))))
-      (with-current-buffer out (setq default-directory root)))))
+               (when (memq (process-status proc) '(exit signal))
+                 (unwind-protect
+                     (when (and (eq (process-status proc) 'exit)
+                                (zerop (process-exit-status proc))
+                                (buffer-live-p buf))
+                       (let ((tbl (agentty-explorer--parse-git-z
+                                   (with-current-buffer (process-buffer proc)
+                                     (buffer-substring-no-properties
+                                      (point-min) (point-max)))
+                                   root)))
+                         (with-current-buffer buf
+                           (setq agentty-explorer--git tbl)
+                           (agentty-explorer--repaint-faces))))
+                   ;; cleanup on EVERY terminal state (exit, kill, error):
+                   (when (buffer-live-p (process-buffer proc))
+                     (kill-buffer (process-buffer proc)))
+                   (when (eq proc agentty-explorer--git-proc)
+                     (setq agentty-explorer--git-proc nil)))))))
+      out)))
 
 (defun agentty-explorer--face-for (abs dirp)
   "Face for entry ABS (directory when DIRP)."

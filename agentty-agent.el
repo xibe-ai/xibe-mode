@@ -93,6 +93,15 @@ exactly where it was and only a pulse marks the spot — so the agent
 re-touching a file you're studying never yanks you around."
   :type 'boolean :group 'agentty)
 
+(defcustom agentty-follow-along-confine t
+  "Restrict follow-along to files inside the active workspace.
+The follow hint is an OSC payload emitted by the agent process, so its
+PATH is untrusted: a confused or hostile agent could point it at any file
+(e.g. ~/.ssh/id_rsa).  When non-nil (the default), a hint whose resolved
+path escapes `agentty-workspace-root' is IGNORED rather than opened.
+Set to nil to follow anywhere the agent points (the old behaviour)."
+  :type 'boolean :group 'agentty)
+
 (defface agentty-follow-mutate-face
   '((t :inherit pulse-highlight-start-face :extend t))
   "Face flashed on a line the agent EDIT/WRITE/MOVE-touched."
@@ -139,6 +148,20 @@ so a read/edit sweep lands in ONE place instead of scattering buffers."
       (ignore-errors
         (pulse-momentary-highlight-one-line (point) face)))))
 
+(defun agentty--follow-allowed-p (path)
+  "Non-nil if PATH may be opened by follow-along.
+When `agentty-follow-along-confine' is set, PATH must resolve to a
+location inside `agentty-workspace-root'; the untrusted agent hint can
+not steer us into arbitrary files outside the project."
+  (or (not agentty-follow-along-confine)
+      (let ((root agentty-workspace-root))
+        (and root
+             (let ((abs  (file-truename (expand-file-name path)))
+                    (base (file-truename (file-name-as-directory root))))
+               ;; abs must be at or below base (string-prefix on truenames,
+               ;; which have symlinks resolved so `..' can't escape).
+               (string-prefix-p base (file-name-as-directory abs)))))))
+
 (defun agentty--handle-follow (payload)
   "Handle a decoded OSC 5379 PAYLOAD string (\"agentty;{json}\")."
   (when (and agentty-follow-along
@@ -152,7 +175,8 @@ so a read/edit sweep lands in ONE place instead of scattering buffers."
                (kind  (let ((k (alist-get 'kind obj)))
                         (and (stringp k) (intern k)))))
           (when (and (equal event "file") path
-                     (memq kind agentty-follow-along-events))
+                     (memq kind agentty-follow-along-events)
+                     (agentty--follow-allowed-p path))
             (cond
              ;; A directory listing: don't yank open dired mid-turn; just
              ;; nudge the explorer if one is showing.

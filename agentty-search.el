@@ -57,16 +57,25 @@
       (let* ((lnum (propertize (format "%5d: " line)
                                'face 'agentty-search-line-number))
              (body (string-trim-right text))
-             ;; highlight query occurrences (case-insensitive, literal)
-             (start 0) (case-fold-search t))
+             ;; highlight query occurrences.  rg searches by REGEX, so try a
+             ;; regexp match first; fall back to a literal scan if the query
+             ;; isn't a valid Emacs regexp (the dialects differ slightly).
+             (case-fold-search t))
         (with-temp-buffer
           (insert body)
           (goto-char (point-min))
-          (while (search-forward query nil t)
-            (put-text-property (match-beginning 0) (match-end 0)
-                               'face 'agentty-search-match))
+          (let ((scan (lambda (fn)
+                        (goto-char (point-min))
+                        (while (and (funcall fn query nil t)
+                                    (> (match-end 0) (match-beginning 0)))
+                          (put-text-property (match-beginning 0) (match-end 0)
+                                             'face 'agentty-search-match)))))
+            (condition-case nil
+                (funcall scan #'re-search-forward)
+              (invalid-regexp
+               (remove-text-properties (point-min) (point-max) '(face nil))
+               (funcall scan #'search-forward))))
           (setq body (buffer-string)))
-        (ignore start)
         (insert (propertize (concat lnum body "\n")
                             'agentty-file file
                             'agentty-line line
@@ -78,23 +87,30 @@
   (let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
+        ;; ignore a chunk from a superseded search whose buffer was reused
+        (when (eq proc agentty-search--proc)
         (setq agentty-search--carry (concat agentty-search--carry chunk))
         (let ((lines (split-string agentty-search--carry "\r?\n")))
           ;; last element may be a partial line; carry it
           (setq agentty-search--carry (car (last lines)))
           (dolist (l (butlast lines))
+            ;; PATH:LINE:COL:TEXT -- the path itself may contain colons
+            ;; (Windows drive letters, odd filenames), so match the two
+            ;; numeric fields explicitly and let the path be non-greedy.
             (when (string-match
-                   "\\`\\([^:]+\\):\\([0-9]+\\):\\([0-9]+\\):\\(.*\\)\\'" l)
+                   "\\`\\(.+?\\):\\([0-9]+\\):\\([0-9]+\\):\\(.*\\)\\'" l)
               (agentty-search--insert-line
                (expand-file-name (match-string 1 l) (agentty-workspace-ensure))
                (string-to-number (match-string 2 l))
                (string-to-number (match-string 3 l))
                (match-string 4 l)
-               agentty-search--query))))))))
+               agentty-search--query)))))))))
 
 (defun agentty-search--sentinel (proc _ev)
   (let ((buf (process-buffer proc)))
-    (when (and (buffer-live-p buf) (memq (process-status proc) '(exit signal)))
+    (when (and (buffer-live-p buf)
+               (eq proc (buffer-local-value 'agentty-search--proc buf))
+               (memq (process-status proc) '(exit signal)))
       (with-current-buffer buf
         (let ((inhibit-read-only t))
           (save-excursion
@@ -107,6 +123,19 @@
                 'face 'agentty-search-count)))))))))
 
 ;;;; jumping --------------------------------------------------------------------
+
+(defun agentty-search--goto-byte-col (col)
+  "Move point to 1-based BYTE column COL on the current line.
+rg's --vimgrep column is a byte offset; converting through the buffer's
+coding system lands correctly on lines with tabs or multibyte chars."
+  (let* ((bol (line-beginning-position))
+         (eol (line-end-position))
+         (cs  (or buffer-file-coding-system 'utf-8))
+         (bytes (encode-coding-string
+                 (buffer-substring-no-properties bol eol) cs))
+         (n (min (max 0 (1- col)) (length bytes)))
+         (prefix (decode-coding-string (substring bytes 0 n) cs)))
+    (goto-char (min (+ bol (length prefix)) eol))))
 
 (defun agentty-search-visit ()
   "Open the hit (or file header) at point in the editor area."
@@ -123,7 +152,10 @@
         (when line
           (goto-char (point-min))
           (forward-line (1- line))
-          (when col (move-to-column (max 0 (1- col))))
+          ;; rg's --vimgrep column is a 1-based BYTE offset into the line;
+          ;; convert bytes -> chars so tabs / multibyte land correctly.
+          (when (and col (> col 1))
+            (agentty-search--goto-byte-col col))
           (recenter))))))
 
 (defun agentty-search-next ()
@@ -179,6 +211,7 @@
       (unless (derived-mode-p 'agentty-search-mode) (agentty-search-mode))
       (when (process-live-p agentty-search--proc)
         (kill-process agentty-search--proc))
+      (setq agentty-search--proc nil)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (propertize (format "“%s”  " query) 'face 'bold)

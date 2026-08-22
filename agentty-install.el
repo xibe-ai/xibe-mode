@@ -138,13 +138,14 @@ Returns the binary path."
         (when agentty-verify
           (let ((want (agentty-install--expected-sha asset))
                 (got  (agentty-install--sha256 tmp)))
-            (when (and want (not (equal want got)))
+            (unless want
+              (delete-file tmp)
+              (error "agentty: no SHA256SUMS entry for %s; refusing to install \
+ unverified binary (set `agentty-verify' to nil to override)" asset))
+            (unless (equal want got)
               (delete-file tmp)
               (error "agentty: checksum mismatch for %s (want %s, got %s)"
-                     asset want got))
-            (unless want
-              (message "agentty: WARNING no SHA256SUMS entry for %s; skipping verify"
-                       asset))))
+                     asset want got))))
         (rename-file tmp dest t)
         (unless (memq system-type '(windows-nt cygwin))
           (set-file-modes dest #o755))
