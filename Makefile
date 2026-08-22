@@ -1,26 +1,48 @@
-# agentty-mode — build the native grid decoder module.
+# agentty-mode --- build, byte-compile, test, lint.
 #
-#   make          build agentty-grid.so
-#   make clean    remove build artifacts (*.so, *.elc)
-#   make test     run the decoder oracle in batch Emacs
+#   make            build the native grid module (agentty-grid.so)
+#   make compile    byte-compile every package .el (warnings as info)
+#   make test       run the decoder oracle in batch Emacs
+#   make lint       byte-compile with warnings promoted to errors
+#   make clean      remove build artifacts (*.so, *.elc)
+#   make all        module + compile + test
 
-CC      ?= cc
 EMACS   ?= emacs
+CC      ?= cc
 CFLAGS  ?= -std=c11 -O2 -fPIC -Wall -Wextra
 LDFLAGS ?= -shared
 
+# The .el files load the module as agentty-grid.so sitting NEXT TO
+# agentty-grid.el (both on load-path), so the artifact lives at the root
+# even though its source is under src/.
 MODULE  := agentty-grid.so
-SRC     := agentty-grid.c
+CSRC    := src/agentty-grid.c
 
-.PHONY: all clean test
+# Package sources: every top-level agentty*.el (agentty.el last so its
+# requires resolve).  Exclude examples/ and test/.
+ELFILES := $(filter-out agentty.el,$(wildcard agentty-*.el)) agentty.el
 
-all: $(MODULE)
+.PHONY: all module compile test lint clean
 
-$(MODULE): $(SRC)
+all: module compile test
+
+module: $(MODULE)
+
+$(MODULE): $(CSRC)
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
-test: $(MODULE)
-	$(EMACS) -Q --batch -L . -l tests-oracle.el
+compile:
+	$(EMACS) -Q --batch -L . \
+	  --eval '(setq byte-compile-error-on-warn nil)' \
+	  -f batch-byte-compile $(ELFILES)
+
+lint:
+	$(EMACS) -Q --batch -L . \
+	  --eval '(setq byte-compile-error-on-warn t)' \
+	  -f batch-byte-compile $(ELFILES)
+
+test: module
+	$(EMACS) -Q --batch -l test/agentty-grid-tests.el
 
 clean:
-	rm -f $(MODULE) *.elc
+	rm -f $(MODULE) *.elc test/*.elc

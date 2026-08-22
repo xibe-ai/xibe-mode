@@ -1002,7 +1002,7 @@ sessions, and any path that made a second grid buffer."
 SINGLETON: kills any other grid-session buffer and any previous
 session living in BUF before starting — there can be only one agentty."
   (unless (agentty-grid-available-p)
-    (error "agentty-grid: module not built (run: gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so)"))
+    (error "agentty-grid: module not built (run `make' in the agentty-mode dir)"))
   (agentty-grid--enforce-singleton buf)
   (with-current-buffer buf
     (agentty-grid--teardown)   ; re-spawn in same buffer: drop old proc/term

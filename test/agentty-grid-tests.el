@@ -1,7 +1,11 @@
 ;; -*- lexical-binding: t; -*-
 ;; ORACLE: random frame sequences through the REAL decoder+replay vs a
 ;; trivial reference model. Any divergence = the corruption, minimized.
-(load "/home/ayush/projects/agentty-mode/agentty-grid.el" nil t)
+;;
+;; Run from the project root:  make test   (or)  emacs -Q --batch -l test/agentty-grid-tests.el
+(let ((root (expand-file-name
+             ".." (file-name-directory (or load-file-name buffer-file-name)))))
+  (load (expand-file-name "agentty-grid.el" root) nil t))
 (agentty-grid-available-p)
 (defun enc-u16 (n) (unibyte-string (logand n 255) (ash n -8)))
 (defun enc-u32 (n) (unibyte-string (logand n 255) (logand (ash n -8) 255)

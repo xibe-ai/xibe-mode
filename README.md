@@ -20,7 +20,7 @@ A clean, **Zed-like IDE for Emacs**, built around
   <img src="docs/demo.gif" alt="agentty-mode demo" width="100%">
 </p>
 
-> **New here?  Read the [GUIDE](GUIDE.md)** — every panel, every key,
+> **New here?  Read the [GUIDE](docs/GUIDE.md)** — every panel, every key,
 > the design decisions, configuration reference and troubleshooting.
 
 Three docks, minimal chrome — Explorer · Editor · agentty:
@@ -64,7 +64,7 @@ next launch.
 
 ```sh
 cd /path/to/agentty-mode
-make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall agentty-grid.c -o agentty-grid.so
+make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall src/agentty-grid.c -o agentty-grid.so
 ```
 
 Needs `emacs-module.h` (ships with Emacs).  Once `agentty-grid.so` sits next to
@@ -126,7 +126,7 @@ which ships with Emacs):
 
 ```sh
 cd ~/.emacs.d/agentty-mode
-make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall agentty-grid.c -o agentty-grid.so
+make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall src/agentty-grid.c -o agentty-grid.so
 ```
 
 **3. Turn it on:**
@@ -164,7 +164,7 @@ manages its own pinned binary on first use.
 
 In the Explorer: `RET`/click open/toggle, `TAB` fold, `a`/`A` new file/dir,
 `r` rename, `d` delete, `y` copy path, `u` parent, `c` collapse all, `g`
-refresh, `q` hide.  Full tables in the [GUIDE](GUIDE.md).
+refresh, `q` hide.  Full tables in the [GUIDE](docs/GUIDE.md).
 
 ## Themes
 
@@ -218,17 +218,27 @@ itself, agentty-mode just wraps Emacs around it.
 | `agentty-explorer.el`   | File-tree sidebar (incremental, async git)      |
 | `agentty-agent.el`      | agentty dock: native grid backend + follow-along |
 | `agentty-grid.el`       | Native grid renderer (drives `agentty-grid.so`) |
-| `agentty-grid.c`        | Dynamic module: binary grid-frame decoder       |
+| `src/agentty-grid.c`    | Dynamic module: binary grid-frame decoder       |
 | `agentty-search.el`     | Project-wide ripgrep search pane                |
 | `agentty-nav.el`        | File finder, symbol jump, command palette       |
 | `agentty-lines.el`      | Hybrid relative/absolute line numbers           |
 | `agentty-keys.el`       | The Zed-style keymap (single owner)             |
 | `agentty-theme.el`      | Tabs, block cursor, modeline, chrome polish     |
 | `agentty-colors.el`     | 31 color themes + live switcher / cycle keys    |
-| `tests-oracle.el`       | Grid replay fuzzer (reference-model diff)       |
+| `test/agentty-grid-tests.el` | Grid replay fuzzer (reference-model diff)  |
 
 Each module owns exactly one concern and `provide`s itself; nothing re-derives
 another module's state.
+
+### Repository layout
+
+    agentty*.el         loadable package (kept at the root so package.el /
+                        MELPA / vc installs find it on load-path)
+    src/                C source for the native grid module
+    test/               batch-Emacs test suite (make test)
+    examples/           sample-init.el
+    docs/               GUIDE.md and assets
+    Makefile            make {module,compile,test,lint,clean,all}
 
 ## License
 
