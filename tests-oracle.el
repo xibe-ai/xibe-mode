@@ -1,3 +1,4 @@
+;; -*- lexical-binding: t; -*-
 ;; ORACLE: random frame sequences through the REAL decoder+replay vs a
 ;; trivial reference model. Any divergence = the corruption, minimized.
 (load "/home/ayush/projects/agentty-mode/agentty-grid.el" nil t)

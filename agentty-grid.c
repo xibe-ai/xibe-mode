@@ -1,5 +1,7 @@
 /* agentty-grid.c — decode agentty's BINARY GRID frames into buffer ops.
  *
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * With AGENTTY_HOST=emacs (and grid mode on), agentty emits maya's grid
  * protocol instead of ANSI: structured cell diffs wrapped in APC frames
  *
@@ -33,6 +35,10 @@
 #include <string.h>
 #include <stdio.h>
 
+/* Emacs refuses to load a module that does not export this symbol; it asserts
+ * the module's license is GPL-compatible.  This module is Apache-2.0, which
+ * the FSF lists as GPLv3-compatible (Apache-2.0 code may be combined into the
+ * GPLv3 Emacs), so the assertion is legally correct. */
 int plugin_is_GPL_compatible;
 
 #define MAX_STYLES 4096
@@ -58,8 +64,10 @@ static emacs_value Qnil;
 
 static void op_push(Term *t, emacs_value v) {
     if (t->ops_len >= t->ops_cap) {
-        t->ops_cap = t->ops_cap ? t->ops_cap * 2 : 128;
-        t->ops = realloc(t->ops, t->ops_cap * sizeof(emacs_value));
+        size_t cap = t->ops_cap ? t->ops_cap * 2 : 128;
+        emacs_value *no = realloc(t->ops, cap * sizeof(emacs_value));
+        if (!no) return;                 /* OOM: drop op, keep old buffer intact */
+        t->ops = no; t->ops_cap = cap;
     }
     t->ops[t->ops_len++] = v;
 }
@@ -174,7 +182,7 @@ static size_t apply_frame(Term *t, const unsigned char *buf, size_t len) {
             uint16_t id = rd16(&r);
             GColor fg = rdcolor(&r), bg = rdcolor(&r);
             uint16_t attrs = rd16(&r);
-            if (id < MAX_STYLES) {
+            if (id < MAX_STYLES) {        /* ids >= MAX_STYLES are silently dropped */
                 t->styles[id].fg = fg; t->styles[id].bg = bg;
                 t->styles[id].attrs = attrs; t->styles[id].valid = 1;
             }
@@ -362,10 +370,15 @@ static emacs_value F_feed(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     if (!e->copy_string_contents(e, a[1], NULL, &len)) return Qnil;
     size_t nb = len > 0 ? (size_t)(len - 1) : 0;
     if (nb) {
-        if (t->acc_len + nb > t->acc_cap) {
+        /* copy_string_contents writes `len` bytes = nb + 1 (a trailing NUL),
+         * so we must reserve nb + 1, not nb, or the NUL lands one byte past
+         * the buffer whenever acc_len + nb == acc_cap exactly. */
+        if (t->acc_len + nb + 1 > t->acc_cap) {
             size_t cap = t->acc_cap ? t->acc_cap : 16384;
-            while (cap < t->acc_len + nb) cap *= 2;
-            t->acc = realloc(t->acc, cap); t->acc_cap = cap;
+            while (cap < t->acc_len + nb + 1) cap *= 2;
+            unsigned char *na = realloc(t->acc, cap);
+            if (!na) return Qnil;                 /* OOM: keep old acc intact */
+            t->acc = na; t->acc_cap = cap;
         }
         e->copy_string_contents(e, a[1], (char *)t->acc + t->acc_len, &len);
         t->acc_len += nb;

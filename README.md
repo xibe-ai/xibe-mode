@@ -64,7 +64,7 @@ next launch.
 
 ```sh
 cd /path/to/agentty-mode
-gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so
+make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall agentty-grid.c -o agentty-grid.so
 ```
 
 Needs `emacs-module.h` (ships with Emacs).  Once `agentty-grid.so` sits next to
@@ -126,7 +126,7 @@ which ships with Emacs):
 
 ```sh
 cd ~/.emacs.d/agentty-mode
-gcc -std=c11 -O2 -fPIC -shared agentty-grid.c -o agentty-grid.so
+make   # or: gcc -std=c11 -O2 -fPIC -shared -Wall agentty-grid.c -o agentty-grid.so
 ```
 
 **3. Turn it on:**
