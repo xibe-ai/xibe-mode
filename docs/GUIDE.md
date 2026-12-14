@@ -1,18 +1,18 @@
-# agentty-mode Guide
+# xibe-mode Guide
 
-Everything you need to *use agentty-mode well* — the layout, every panel,
+Everything you need to *use xibe-mode well* — the layout, every panel,
 every key, and the design decisions that make it fast.
 
 ## The layout
 
 ```
 ┌───────────┬──────────────────────┬─────────────────┐
-│ Explorer  │        Editor        │     agentty     │
+│ Explorer  │        Editor        │     xibe     │
 │ file tree │     your buffers     │   agent panel   │
 └───────────┴──────────────────────┴─────────────────┘
 ```
 
-Enable with `(agentty-mode 1)` (or `M-x agentty`).  Both docks are side
+Enable with `(xibe-mode 1)` (or `M-x xibe`).  Both docks are side
 windows: your editor buffers never open inside them.
 
 ## Keys at a glance
@@ -40,7 +40,7 @@ windows: your editor buffers never open inside them.
 
 ## The agent panel
 
-The panel runs **agentty's real TUI** — not a chat box.  agentty renders
+The panel runs **xibe's real TUI** — not a chat box.  xibe renders
 into a binary cell grid that a small C module decodes straight into the
 buffer: no ANSI re-parsing, no terminal emulator in the middle.
 
@@ -52,22 +52,22 @@ What you get:
   edge.
 - **Native scrolling.**  The wheel, the scrollbar, `S-PgUp`/`S-PgDn`,
   `S-Home`/`S-End` all scroll Emacs.  Everything else — including
-  `S-Tab`, `C-arrows`, `F`-keys — goes to agentty with correct terminal
+  `S-Tab`, `C-arrows`, `F`-keys — goes to xibe with correct terminal
   encodings.
 - **No overscroll.**  Neither past the top nor past the bottom; the
   bottom edge is clamped before redisplay paints, like the top edge.
-- **Full-rate animation.**  Spinners/reveal effects run at agentty's
+- **Full-rate animation.**  Spinners/reveal effects run at xibe's
   33 ms tick; frames are applied atomically, so nothing flickers.
 
-Panel keys: everything types into agentty except the scroll keys above,
+Panel keys: everything types into xibe except the scroll keys above,
 `C-x o` (leave the panel), `C-x b`, and `C-x C-x` (send a literal
 `C-x`).
 
 ### Follow-along
 
-When the agent reads or edits a file, agentty emits a private escape
-code; agentty-mode opens that file in the editor.  Disable with
-`(setq agentty-follow-along nil)`.
+When the agent reads or edits a file, xibe emits a private escape
+code; xibe-mode opens that file in the editor.  Disable with
+`(setq xibe-follow-along nil)`.
 
 ## The Explorer
 
@@ -104,27 +104,27 @@ Asynchronous ripgrep with results grouped by file:
 - `g` reruns the query, `q` closes.
 - With an active region, `C-S-f` pre-fills it as the query.
 
-## Line numbers (`agentty-lines-mode`)
+## Line numbers (`xibe-lines-mode`)
 
 Hybrid numbers, the vim/Zed trick:
 
 - The **current line** shows its absolute number, bold.
 - **Every other line** shows its distance from point.
 - So the gutter literally displays the argument for a jump: see `7`,
-  type `C-u 7 C-n` (or use `M-x agentty-goto-line-hybrid`).
+  type `C-u 7 C-n` (or use `M-x xibe-goto-line-hybrid`).
 
 Only `prog-mode`/`conf-mode` buffers get numbers — text, org, docks and
 terminals stay clean.  `C-c a l` flips hybrid ↔ absolute per buffer;
-`(setq agentty-lines-relative nil)` makes absolute the default.
+`(setq xibe-lines-relative nil)` makes absolute the default.
 
 ## Appearance
 
-Applied by `agentty-theme-apply` when the mode starts; everything is
+Applied by `xibe-theme-apply` when the mode starts; everything is
 restored when it turns off:
 
 - Zed-flat **tabs** derived from your active theme — the current tab
   merges with the editor background, modified files carry `●`.
-- Solid **block cursor**, no blink (`agentty-block-cursor`).
+- Solid **block cursor**, no blink (`xibe-block-cursor`).
 - Compact **modeline**: `● path › to › file  branch  ln:col  mode`.
 - Hairline window dividers, slim fringes, pixel-precision scrolling.
 
@@ -138,42 +138,42 @@ Explorer, finder, search, and the agent all re-scope to it.
 
 ```elisp
 ;; Panels
-(setq agentty-explorer-side 'left     ; or 'right
-      agentty-explorer-width 30
-      agentty-side 'right
-      agentty-width 74)
+(setq xibe-explorer-side 'left     ; or 'right
+      xibe-explorer-width 30
+      xibe-side 'right
+      xibe-width 74)
 
 ;; Agent
-(setq agentty-program "~/projects/agentty/build/agentty" ; explicit binary
-      agentty-follow-along t
-      agentty-sandbox nil            ; e.g. "off"
-      agentty-args '())
+(setq xibe-program "~/projects/xibe/build/xibe" ; explicit binary
+      xibe-follow-along t
+      xibe-sandbox nil            ; e.g. "off"
+      xibe-args '())
 
 ;; Looks
-(setq agentty-tabs t
-      agentty-minimal-modeline t
-      agentty-block-cursor t
-      agentty-color-theme 'tokyo-night    ; one of 31 (nil = inherit yours)
-      agentty-ui-font-scale 0.9          ; whole UI font size (1.0 = off)
-      agentty-lines-relative t
-      agentty-editor-truncate-lines t   ; no line wrap in editor buffers
-      agentty-editor-text-scale 0)      ; EXTRA editor-only step on top of UI scale
+(setq xibe-tabs t
+      xibe-minimal-modeline t
+      xibe-block-cursor t
+      xibe-color-theme 'tokyo-night    ; one of 31 (nil = inherit yours)
+      xibe-ui-font-scale 0.9          ; whole UI font size (1.0 = off)
+      xibe-lines-relative t
+      xibe-editor-truncate-lines t   ; no line wrap in editor buffers
+      xibe-editor-text-scale 0)      ; EXTRA editor-only step on top of UI scale
 
 ;; 31 built-in color themes cover the whole UI (editor, gutter, modeline, tabs,
 ;; Explorer, syntax).  Switch live with C-c a ] / [ (cycle), C-c a T (pick),
-;; C-c a R (random) — or M-x agentty-theme-pick.  A few of them:
+;; C-c a R (random) — or M-x xibe-theme-pick.  A few of them:
 ;;   tokyo-night  catppuccin-mocha  gruvbox-dark  nord  dracula  kanagawa
 ;;   rose-pine  everforest-dark  ayu-dark  oxocarbon  synthwave  cyberpunk
 ;;   matrix  monokai-pro  github-dark  … plus light: catppuccin-latte,
 ;;   github-light, solarized-light, rose-pine-dawn.
 
 ;; Search
-(setq agentty-search-rg-args '("--smart-case" "--hidden" "--glob" "!.git/"))
+(setq xibe-search-rg-args '("--smart-case" "--hidden" "--glob" "!.git/"))
 ```
 
 ## Performance notes (what makes it fast)
 
-- The grid module decodes agentty's frames in C; Elisp replay costs
+- The grid module decodes xibe's frames in C; Elisp replay costs
   ~0.1 ms per frame.
 - Frames coalesce on a 16 ms clock — one buffer update + one redisplay
   per ~60 Hz tick regardless of PTY chunk rate.
@@ -188,8 +188,8 @@ Explorer, finder, search, and the agent all re-scope to it.
 
 | Symptom | Check |
 |---|---|
-| Panel is black | `M-x agentty-which` — is the binary current?  `M-x agentty-grid-stats` — are chunks arriving? |
+| Panel is black | `M-x xibe-which` — is the binary current?  `M-x xibe-grid-stats` — are chunks arriving? |
 | Wheel scroll feels off | You're on an old build — update; scrolling is native now. |
 | No git colors in tree | Is the workspace a git repo?  Colors arrive async, give it a beat. |
 | No search | `rg` must be on PATH. |
-| Module missing | `make` (or `gcc -std=c11 -O2 -fPIC -shared -Wall src/agentty-grid.c -o agentty-grid.so`) |
+| Module missing | `make` (or `gcc -std=c11 -O2 -fPIC -shared -Wall src/xibe-grid.c -o xibe-grid.so`) |

@@ -1,15 +1,15 @@
-;;; agentty-grid.el --- fast agentty terminal for Emacs (C ANSI decoder)  -*- lexical-binding: t; -*-
+;;; xibe-grid.el --- fast xibe terminal for Emacs (C ANSI decoder)  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
-;; A terminal for the agentty dock.  agentty runs in its inline/ANSI mode
-;; (AGENTTY_EMACS_GRID=0) — the exact stream that renders perfectly in
-;; ansi-term — and the C module (agentty-grid.so) decodes that ANSI FAST into a
+;; A terminal for the xibe dock.  xibe runs in its inline/ANSI mode
+;; (XIBE_EMACS_GRID=0) — the exact stream that renders perfectly in
+;; ansi-term — and the C module (xibe-grid.so) decodes that ANSI FAST into a
 ;; compact list of buffer OPS.  This file just REPLAYS those ops at a cursor:
 ;;
 ;;   • we do NOT keep a screen model or scrollback ring;
 ;;   • the buffer simply GROWS as text arrives, and Emacs owns the scrolling;
-;;   • agentty's only vertical motions are \n (append) and ESC[A (cursor up, to
+;;   • xibe's only vertical motions are \n (append) and ESC[A (cursor up, to
 ;;     redraw the current block in place), so a redraw overwrites a few lines
 ;;     that are already in the buffer — like ansi-term, nothing flickers.
 ;;
@@ -19,54 +19,54 @@
 
 (require 'cl-lib)
 
-(defgroup agentty-grid nil
-  "Terminal renderer for the agentty dock."
-  :group 'agentty)
+(defgroup xibe-grid nil
+  "Terminal renderer for the xibe dock."
+  :group 'xibe)
 
-(defcustom agentty-grid-timer-delay 0.016
+(defcustom xibe-grid-timer-delay 0.016
   "Seconds to coalesce output before replaying.
 Updates within this window batch into ONE buffer replay + redisplay
 (0.016 ≈ 60fps).  A long streamed turn delivers PTY chunks far faster than
 the eye can see; replaying each one individually (0) triples the buffer
 work for no visible benefit."
-  :type 'number :group 'agentty-grid)
+  :type 'number :group 'xibe-grid)
 
 ;;;; module --------------------------------------------------------------------
 
-(defconst agentty-grid--dir
+(defconst xibe-grid--dir
   (or (and load-file-name (file-name-directory load-file-name))
       (and buffer-file-name (file-name-directory buffer-file-name))
-      (ignore-errors (file-name-directory (locate-library "agentty-grid.el"))))
+      (ignore-errors (file-name-directory (locate-library "xibe-grid.el"))))
   "Directory this file was loaded from (captured at load time).")
 
-(defvar agentty-grid--module-loaded nil)
+(defvar xibe-grid--module-loaded nil)
 
-(defun agentty-grid-available-p ()
+(defun xibe-grid-available-p ()
   "Non-nil when the C core is built and loadable."
-  (or agentty-grid--module-loaded
-      (let ((so (and agentty-grid--dir
-                     (expand-file-name "agentty-grid.so" agentty-grid--dir))))
+  (or xibe-grid--module-loaded
+      (let ((so (and xibe-grid--dir
+                     (expand-file-name "xibe-grid.so" xibe-grid--dir))))
         (when (and so (file-exists-p so) (fboundp 'module-load))
           (condition-case err
-              (progn (module-load so) (setq agentty-grid--module-loaded t))
-            (error (message "agentty-grid: %s" err) nil))))))
+              (progn (module-load so) (setq xibe-grid--module-loaded t))
+            (error (message "xibe-grid: %s" err) nil))))))
 
-(declare-function agentty-grid--new "agentty-grid.so")
-(declare-function agentty-grid--free "agentty-grid.so")
-(declare-function agentty-grid--feed "agentty-grid.so")
+(declare-function xibe-grid--new "xibe-grid.so")
+(declare-function xibe-grid--free "xibe-grid.so")
+(declare-function xibe-grid--feed "xibe-grid.so")
 
 ;;;; state ---------------------------------------------------------------------
 
-(defvar-local agentty-grid--term nil "Handle of the C ANSI decoder.")
-(defvar-local agentty-grid--proc nil "The agentty process.")
-(defvar-local agentty-grid--cols 0)
-(defvar-local agentty-grid--rows 0)
-(defvar-local agentty-grid--follow nil
+(defvar-local xibe-grid--term nil "Handle of the C ANSI decoder.")
+(defvar-local xibe-grid--proc nil "The xibe process.")
+(defvar-local xibe-grid--cols 0)
+(defvar-local xibe-grid--rows 0)
+(defvar-local xibe-grid--follow nil
   "Optional function called with an OSC 5379 payload string.")
-(defvar-local agentty-grid--pending nil "Coalesce timer, when timer-delay > 0.")
-(defvar-local agentty-grid--queued nil
+(defvar-local xibe-grid--pending nil "Coalesce timer, when timer-delay > 0.")
+(defvar-local xibe-grid--queued nil
   "Chunks (op vectors) awaiting a coalesced replay, most recent first.")
-(defvar agentty-grid--last-wheel 0
+(defvar xibe-grid--last-wheel 0
   "`float-time' of the last wheel/scroll input anywhere (global hook).
 Used ONLY to gate tail RE-ATTACHMENT (never to touch a window): it
 distinguishes \"mid upward gesture leaving the bottom\" (events flowing,
@@ -75,7 +75,7 @@ vscroll\" (quiet, should re-stick).  pixel-scroll momentum glides end
 mid-line, leaving nonzero vscroll — a zero-vscroll re-attach test
 permanently detached anyone returning from deep scrollback.")
 
-(defun agentty-grid--note-wheel ()
+(defun xibe-grid--note-wheel ()
   "Stamp wheel/scroll input (global `pre-command-hook', cheap)."
   (when (or (and (symbolp this-command) this-command
                  (string-match-p "scroll" (symbol-name this-command)))
@@ -83,55 +83,55 @@ permanently detached anyone returning from deep scrollback.")
                  (memq (event-basic-type last-input-event)
                        '(wheel-up wheel-down wheel-left wheel-right
                          mouse-4 mouse-5))))
-    (setq agentty-grid--last-wheel (float-time))))
+    (setq xibe-grid--last-wheel (float-time))))
 
-(defun agentty-grid--wheel-quiet-p ()
+(defun xibe-grid--wheel-quiet-p ()
   "Non-nil when no wheel/scroll input arrived for a short while."
-  (> (- (float-time) agentty-grid--last-wheel) 0.3))
+  (> (- (float-time) xibe-grid--last-wheel) 0.3))
 
-(defvar-local agentty-grid--stat-chunks 0 "PTY chunks received.")
-(defvar-local agentty-grid--stat-ops 0 "Ops decoded.")
-(defvar-local agentty-grid--stat-last 0 "float-time of last PTY chunk.")
+(defvar-local xibe-grid--stat-chunks 0 "PTY chunks received.")
+(defvar-local xibe-grid--stat-ops 0 "Ops decoded.")
+(defvar-local xibe-grid--stat-last 0 "float-time of last PTY chunk.")
 
-(defun agentty-grid-stats ()
+(defun xibe-grid-stats ()
   "Report grid stream liveness for the current buffer.
 Say when the last PTY chunk arrived — the discriminator for \"who stalled\":
 if chunks keep arriving while the UI is frozen, the stall is host-side; if
 they stopped, the app's render loop went quiet."
   (interactive)
-  (message "agentty-grid: %d chunks, %d ops, last chunk %.2fs ago, queued %d, timer %s"
-           agentty-grid--stat-chunks agentty-grid--stat-ops
-           (if (zerop agentty-grid--stat-last) -1.0
-             (- (float-time) agentty-grid--stat-last))
-           (length agentty-grid--queued)
-           (if agentty-grid--pending "armed" "idle")))
+  (message "xibe-grid: %d chunks, %d ops, last chunk %.2fs ago, queued %d, timer %s"
+           xibe-grid--stat-chunks xibe-grid--stat-ops
+           (if (zerop xibe-grid--stat-last) -1.0
+             (- (float-time) xibe-grid--stat-last))
+           (length xibe-grid--queued)
+           (if xibe-grid--pending "armed" "idle")))
 
 
 ;;;; faces ---------------------------------------------------------------------
 
-(defvar agentty-grid--face-cache (make-hash-table :test 'equal))
+(defvar xibe-grid--face-cache (make-hash-table :test 'equal))
 
-(defconst agentty-grid--ansi16
+(defconst xibe-grid--ansi16
   ["black" "red3" "green3" "yellow3" "blue2" "magenta3" "cyan3" "gray90"
    "gray50" "red" "green" "yellow" "DeepSkyBlue1" "magenta" "cyan" "white"])
 
-(defun agentty-grid--xterm256 (i)
+(defun xibe-grid--xterm256 (i)
   (cond
-   ((< i 16) (aref agentty-grid--ansi16 i))
+   ((< i 16) (aref xibe-grid--ansi16 i))
    ((< i 232)
     (let* ((n (- i 16)) (r (/ n 36)) (g (/ (% n 36) 6)) (b (% n 6))
            (v (lambda (c) (if (zerop c) 0 (+ 55 (* c 40))))))
       (format "#%02x%02x%02x" (funcall v r) (funcall v g) (funcall v b))))
    (t (let ((l (+ 8 (* (- i 232) 10)))) (format "#%02x%02x%02x" l l l)))))
 
-(defun agentty-grid--color (spec)
+(defun xibe-grid--color (spec)
   (cond ((null spec) nil)
         ((stringp spec) spec)                        ; "#rrggbb"
         ((integerp spec)
-         (if (< spec 16) (aref agentty-grid--ansi16 (max 0 (min 15 spec)))
-           (agentty-grid--xterm256 spec)))))
+         (if (< spec 16) (aref xibe-grid--ansi16 (max 0 (min 15 spec)))
+           (xibe-grid--xterm256 spec)))))
 
-(defun agentty-grid--face (fg bg attrs)
+(defun xibe-grid--face (fg bg attrs)
   "Build (and cache) a face plist from a [fg bg attrs] triple."
   ;; Hot path: this runs once per patched run.  Build a cache KEY without
   ;; consing when fg/bg are the common small representations (nil, or a
@@ -149,12 +149,12 @@ they stopped, the app's render loop went quiet."
                (list fg bg attrs))))
     ;; `gethash' default nil is ambiguous with a legitimately-empty face, so
     ;; the empty face is stored as t and mapped back to nil on read.
-    (let ((hit (gethash key agentty-grid--face-cache '--miss)))
+    (let ((hit (gethash key xibe-grid--face-cache '--miss)))
       (if (not (eq hit '--miss))
           (if (eq hit t) nil hit)          ; cached (t means empty face -> nil)
         (let* ((inv (/= 0 (logand attrs 32)))
-               (fgc (agentty-grid--color fg))
-               (bgc (agentty-grid--color bg))
+               (fgc (xibe-grid--color fg))
+               (bgc (xibe-grid--color bg))
                (f '()))
           (when inv (cl-rotatef fgc bgc))
           (when fgc (setq f (plist-put f :foreground fgc)))
@@ -165,18 +165,18 @@ they stopped, the app's render loop went quiet."
           (when (/= 0 (logand attrs 16)) (setq f (plist-put f :strike-through t)))
           (when (and inv (null fgc) (null bgc))
             (setq f (plist-put f :inverse-video t)))
-          (puthash key (or f t) agentty-grid--face-cache)
+          (puthash key (or f t) xibe-grid--face-cache)
           f)))))
 
 ;;;; op replay (home-relative row patches over live region + frozen history) --
 ;;
-;; The buffer is split in two by the `agentty-grid--home' marker:
+;; The buffer is split in two by the `xibe-grid--home' marker:
 ;;
 ;;   [point-min .. home)   FROZEN HISTORY — committed scrollback.  Never
 ;;                         patched, resized, cleared or re-stated again.  A
 ;;                         scroll position anchored here is stable forever:
 ;;                         that is what makes scrolling work.
-;;   [home .. point-max]   LIVE REGION — the surface agentty redraws.  Frame
+;;   [home .. point-max]   LIVE REGION — the surface xibe redraws.  Frame
 ;;                         row R is the R'th line BELOW home; a run overwrites
 ;;                         columns [col, col+len) of that line.
 ;;
@@ -190,19 +190,19 @@ they stopped, the app's render loop went quiet."
 ;;   ["clear"]                      wipe the LIVE region (history untouched)
 ;;   [ROW COL "text" [fg bg attrs]] overwrite live line ROW cols [COL,COL+len)
 
-(defvar-local agentty-grid--surface 0 "Number of lines in the live region.")
-(defvar-local agentty-grid--home nil
+(defvar-local xibe-grid--surface 0 "Number of lines in the live region.")
+(defvar-local xibe-grid--home nil
   "Marker at the start of the live region (history/live boundary).")
 
-(defun agentty-grid--home-pos ()
+(defun xibe-grid--home-pos ()
   "Position of the start of the live region, initializing the marker."
-  (unless (and agentty-grid--home (marker-buffer agentty-grid--home))
-    (setq agentty-grid--home (copy-marker (point-min))))
-  (marker-position agentty-grid--home))
+  (unless (and xibe-grid--home (marker-buffer xibe-grid--home))
+    (setq xibe-grid--home (copy-marker (point-min))))
+  (marker-position xibe-grid--home))
 
-(defun agentty-grid--live-lines ()
+(defun xibe-grid--live-lines ()
   "Number of physical lines in the live region."
-  (let ((home (agentty-grid--home-pos)))
+  (let ((home (xibe-grid--home-pos)))
     (if (= home (point-max))
         0
       (let ((n (count-lines home (point-max))))
@@ -210,23 +210,23 @@ they stopped, the app's render loop went quiet."
         (save-excursion (goto-char (point-max)) (unless (bolp) (setq n (1+ n))))
         n))))
 
-(defun agentty-grid--ensure-lines (n)
+(defun xibe-grid--ensure-lines (n)
   "Make the live region hold at least N physical lines."
-  (let ((have (agentty-grid--live-lines)))
+  (let ((have (xibe-grid--live-lines)))
     (when (< have n)
       (goto-char (point-max))
-      (unless (or (= (agentty-grid--home-pos) (point-max)) (bolp))
+      (unless (or (= (xibe-grid--home-pos) (point-max)) (bolp))
         (insert "\n") (setq have (1+ have)))
       (when (< have n) (insert (make-string (- n have) ?\n))))))
 
-(defun agentty-grid--goto-line (row)
+(defun xibe-grid--goto-line (row)
   "Move point to the start of live-region line ROW (0-based), creating it.
 ABSOLUTE addressing from home, every op (rows arrive in arbitrary
 order — no relative cursor; and never back-walk from eob — both
 corrupted the surface, caught by the oracle fuzzer).  Padding is
 deterministic: normalize the region to end in a newline, then
 `forward-line's shortfall IS the number of missing lines exactly."
-  (goto-char (agentty-grid--home-pos))
+  (goto-char (xibe-grid--home-pos))
   (let ((short (forward-line row)))
     (unless (and (zerop short) (bolp))
       ;; Region doesn't have row+1 physical lines.  Normalize: ensure the
@@ -235,28 +235,28 @@ deterministic: normalize the region to end in a newline, then
       ;; exact: re-walk reports shortfall S = lines still missing.
       (goto-char (point-max))
       (unless (or (= (point-min) (point-max)) (bolp)) (insert "\n"))
-      (goto-char (agentty-grid--home-pos))
+      (goto-char (xibe-grid--home-pos))
       (let ((missing (forward-line row)))
         (when (> missing 0)
           (goto-char (point-max))
           (insert (make-string missing ?\n))))
-      (goto-char (agentty-grid--home-pos))
+      (goto-char (xibe-grid--home-pos))
       (forward-line row))
     (beginning-of-line)))
 
-(defun agentty-grid--ascii-p (s)
+(defun xibe-grid--ascii-p (s)
   "Non-nil if string S is pure ASCII.
 A multibyte char encodes to more than one byte, so equal byte- and
 char-counts means every char is single-byte (hence single display column)."
   (= (string-bytes s) (length s)))
 
-(defconst agentty-grid--max-col 8192
+(defconst xibe-grid--max-col 8192
   "Hard ceiling on a patch's target column.
 A well-formed frame never addresses a column this large; clamping here keeps
 a corrupt run (bad codepoint count upstream, decoder desync) from padding a
 line with tens of thousands of spaces and stalling redisplay.")
 
-(defun agentty-grid--cell-span (bol col end-col)
+(defun xibe-grid--cell-span (bol col end-col)
   "Map the display-column range [COL, END-COL) on the line at BOL to a cell
 span, honouring wide glyphs.  Returns (BEG EBEG-COL EEND-COL) where BEG..the
 returned end position covers WHOLE characters and:
@@ -284,20 +284,20 @@ first if it is shorter than END-COL."
     (unless beg (setq beg (point) ebeg-col c))
     (list beg ebeg-col c)))
 
-(defun agentty-grid--patch (row col text face)
+(defun xibe-grid--patch (row col text face)
   "Overwrite line ROW columns [COL, COL+len) with TEXT, applying FACE.
 Absolute entry point (used by tests / any non-batch caller)."
-  (agentty-grid--goto-line row)
-  (agentty-grid--patch-here col text face))
+  (xibe-grid--goto-line row)
+  (xibe-grid--patch-here col text face))
 
-(defun agentty-grid--patch-here (col text face)
+(defun xibe-grid--patch-here (col text face)
   "Overwrite the CURRENT line's columns [COL, COL+len) with TEXT + FACE.
 Point must be at the line's BOL on entry; it is LEFT at BOL on exit so the
 forward-cursor replay can walk to the next row with a relative
 `forward-line'.  Patches never add/remove newlines, so the line structure
 is unchanged."
   (let ((bol (point))
-        (col (min col agentty-grid--max-col)))  ; clamp corrupt/runaway columns
+        (col (min col xibe-grid--max-col)))  ; clamp corrupt/runaway columns
     ;; COL and the overwrite span are DISPLAY COLUMNS, not character counts:
     ;; maya lays the grid out by column and a wide glyph (CJK / some box
     ;; drawing) is one codepoint but two columns.  Indexing the buffer by
@@ -311,7 +311,7 @@ is unchanged."
     ;; width-aware `move-to-column' translator (which also handles wide-glyph
     ;; landing + short-line padding).
     (let* ((n (length text))
-           (ascii (agentty-grid--ascii-p text))
+           (ascii (xibe-grid--ascii-p text))
            ;; For ASCII text WIDTH == N (one column per char); only compute
            ;; the width-aware value when we actually need it (wide text).
            (width (if ascii n (string-width text)))
@@ -341,13 +341,13 @@ is unchanged."
               (when face (put-text-property beg (+ beg n) 'face face))))
         ;; ── width-aware path (wide glyphs present) ─────────────────────────
         ;; Terminal-exact: writing to ANY cell a double-width glyph occupies
-        ;; destroys the WHOLE glyph.  `agentty-grid--cell-span' walks cells to
+        ;; destroys the WHOLE glyph.  `xibe-grid--cell-span' walks cells to
         ;; find the position span covering [COL, COL+WIDTH), expanded to whole
         ;; glyphs, and reports the true column boundaries so we can re-pad the
         ;; glyph halves that fall outside the patch.
         (let* ((indent-tabs-mode nil)
                (target-end (+ col width))
-               (span (agentty-grid--cell-span bol col target-end))
+               (span (xibe-grid--cell-span bol col target-end))
                (beg (nth 0 span))
                (ebeg-col (nth 1 span))       ; <= col
                (eend-col (nth 2 span))       ; >= target-end
@@ -366,7 +366,7 @@ is unchanged."
     ;; Restore BOL so the next relative forward-line starts from a line start.
     (goto-char bol)))
 
-(defun agentty-grid--resize (rows &optional cols)
+(defun xibe-grid--resize (rows &optional cols)
   "Set the LIVE region to exactly ROWS lines (and ≤ COLS columns).
 History is untouched.  maya emits Resize before a FULL frame
 (shrink/width change: every live row is re-stated) and before growth
@@ -376,18 +376,18 @@ every live line's tail past COLS: on a NARROWING resize the re-stating
 runs only cover [0, new-width) — characters beyond that from the old
 width were never overwritten and survived as a garbled right-edge
 strip."
-  (setq agentty-grid--surface rows)
+  (setq xibe-grid--surface rows)
   (let* ((inhibit-read-only t)
-         (have (agentty-grid--live-lines)))
+         (have (xibe-grid--live-lines)))
     (cond
      ((< have rows)
-      (agentty-grid--ensure-lines rows))
+      (xibe-grid--ensure-lines rows))
      ((> have rows)
-      (goto-char (agentty-grid--home-pos)) (forward-line rows)
+      (goto-char (xibe-grid--home-pos)) (forward-line rows)
       (delete-region (point) (point-max))))
     ;; width truncation: every live line loses its tail beyond COLS
     (when (and cols (> cols 0))
-      (goto-char (agentty-grid--home-pos))
+      (goto-char (xibe-grid--home-pos))
       (while (not (eobp))
         ;; Truncate to COLS DISPLAY columns (wide glyphs count as two), not
         ;; COLS characters — char-based cutting split wide glyphs and left
@@ -398,14 +398,14 @@ strip."
             (delete-region (point) eol)))
         (forward-line 1)))))
 
-(defun agentty-grid--clear ()
+(defun xibe-grid--clear ()
   "Blank the LIVE region.  Frozen history above home is never touched —
 this is what keeps scroll positions in history stable across full repaints."
   (let ((inhibit-read-only t))
-    (delete-region (agentty-grid--home-pos) (point-max)))
-  (setq agentty-grid--surface 0))
+    (delete-region (xibe-grid--home-pos) (point-max)))
+  (setq xibe-grid--surface 0))
 
-(defun agentty-grid--commit (n)
+(defun xibe-grid--commit (n)
   "Freeze the top N live lines into history: bump the home marker.
 O(1); no text moves, nothing repaints, and every scroll position above
 the boundary stays anchored to text that will never change again.
@@ -414,9 +414,9 @@ at eob on an unterminated line (pad-trim strips final newlines), add
 the newline — otherwise the next live row 0 would concatenate onto the
 last history row (oracle-caught off-by-one)."
   (when (> n 0)
-    (agentty-grid--ensure-lines n)
+    (xibe-grid--ensure-lines n)
     (let ((pos (save-excursion
-                 (goto-char (agentty-grid--home-pos))
+                 (goto-char (xibe-grid--home-pos))
                  (let ((short (forward-line n)))
                    (when (or (> short 0) (not (bolp)))
                      ;; boundary beyond existing lines: pad the EXACT
@@ -426,10 +426,10 @@ last history row (oracle-caught off-by-one)."
                      (goto-char (point-max))
                      (insert (make-string (+ short (if (bolp) 0 1)) ?\n))))
                  (point))))
-      (set-marker agentty-grid--home pos)
-      (setq agentty-grid--surface (max 0 (- agentty-grid--surface n))))))
+      (set-marker xibe-grid--home pos)
+      (setq xibe-grid--surface (max 0 (- xibe-grid--surface n))))))
 
-(defvar-local agentty-grid--cur-row -1
+(defvar-local xibe-grid--cur-row -1
   "Row (0-based from home) point currently sits at the start of, or -1.
 Valid only while replaying a maximal RUN of patch ops with no structural
 op (resize/clear/commit) between them: patches never add or remove lines
@@ -437,82 +437,82 @@ op (resize/clear/commit) between them: patches never add or remove lines
 stable and point can walk FORWARD from the previous patched row instead of
 re-seeking from home every op.  Any structural op resets it to -1.")
 
-(defun agentty-grid--goto-row-fast (row)
-  "Like `agentty-grid--goto-line' but O(delta) when ROW >= the cursor row.
-Relies on `agentty-grid--cur-row'/point being a valid line start from a
+(defun xibe-grid--goto-row-fast (row)
+  "Like `xibe-grid--goto-line' but O(delta) when ROW >= the cursor row.
+Relies on `xibe-grid--cur-row'/point being a valid line start from a
 prior patch in the same run.  Falls back to the absolute walk otherwise."
-  (if (and (>= agentty-grid--cur-row 0)
-           (>= row agentty-grid--cur-row)
+  (if (and (>= xibe-grid--cur-row 0)
+           (>= row xibe-grid--cur-row)
            (bolp))
       ;; Forward-only walk from where we already are.  `forward-line' returns
       ;; the shortfall; if the region is short, defer to the padding-correct
       ;; absolute path (rare: only the trailing rows of a growing surface).
-      (let ((short (forward-line (- row agentty-grid--cur-row))))
+      (let ((short (forward-line (- row xibe-grid--cur-row))))
         (if (and (zerop short) (bolp))
-            (setq agentty-grid--cur-row row)
-          (agentty-grid--goto-line row)
-          (setq agentty-grid--cur-row row)))
-    (agentty-grid--goto-line row)
-    (setq agentty-grid--cur-row row)))
+            (setq xibe-grid--cur-row row)
+          (xibe-grid--goto-line row)
+          (setq xibe-grid--cur-row row)))
+    (xibe-grid--goto-line row)
+    (setq xibe-grid--cur-row row)))
 
-(defun agentty-grid--replay (ops)
+(defun xibe-grid--replay (ops)
   "Apply the C decoder's OPS to the buffer."
-  (setq agentty-grid--cur-row -1)
+  (setq xibe-grid--cur-row -1)
   (cl-loop for op across ops do
     (let ((head (aref op 0)))
       (cond
        ((integerp head)                 ; [ROW COL TEXT FACE]
-        (agentty-grid--goto-row-fast head)
-        (agentty-grid--patch-here (aref op 1) (aref op 2)
+        (xibe-grid--goto-row-fast head)
+        (xibe-grid--patch-here (aref op 1) (aref op 2)
                               (let ((tri (aref op 3)))
-                                (and tri (agentty-grid--face
+                                (and tri (xibe-grid--face
                                           (aref tri 0) (aref tri 1) (aref tri 2))))))
-       ((equal head "resize") (setq agentty-grid--cur-row -1)
-                              (agentty-grid--resize (aref op 1)
+       ((equal head "resize") (setq xibe-grid--cur-row -1)
+                              (xibe-grid--resize (aref op 1)
                                                     (and (> (length op) 2)
                                                          (aref op 2))))
-       ((equal head "clear")  (setq agentty-grid--cur-row -1)
-                              (agentty-grid--clear))
-       ((equal head "commit") (setq agentty-grid--cur-row -1)
-                              (agentty-grid--commit (aref op 1)))
+       ((equal head "clear")  (setq xibe-grid--cur-row -1)
+                              (xibe-grid--clear))
+       ((equal head "commit") (setq xibe-grid--cur-row -1)
+                              (xibe-grid--commit (aref op 1)))
        ;; ["follow" PAYLOAD] -- OSC 5379 extracted by the C decoder in the
        ;; same pass that decoded the frames (no second scan in Elisp).
        ((equal head "follow")
-        (when agentty-grid--follow
-          (ignore-errors (funcall agentty-grid--follow (aref op 1)))))))))
+        (when xibe-grid--follow
+          (ignore-errors (funcall xibe-grid--follow (aref op 1)))))))))
 
 ;;;; process -------------------------------------------------------------------
 
-(defun agentty-grid--filter (proc bytes)
+(defun xibe-grid--filter (proc bytes)
   "Decode BYTES in C and replay the resulting ops into the buffer."
   (let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (setq agentty-grid--stat-chunks (1+ agentty-grid--stat-chunks)
-              agentty-grid--stat-last (float-time))
+        (setq xibe-grid--stat-chunks (1+ xibe-grid--stat-chunks)
+              xibe-grid--stat-last (float-time))
         (condition-case err
-            (when agentty-grid--term
-              (let ((ops (agentty-grid--feed agentty-grid--term bytes)))
-                (setq agentty-grid--stat-ops (+ agentty-grid--stat-ops (length ops)))
+            (when xibe-grid--term
+              (let ((ops (xibe-grid--feed xibe-grid--term bytes)))
+                (setq xibe-grid--stat-ops (+ xibe-grid--stat-ops (length ops)))
                 (when (> (length ops) 0)
-                  (if (> agentty-grid-timer-delay 0)
+                  (if (> xibe-grid-timer-delay 0)
                       (progn
                         ;; Push the chunk; --flush replays in arrival order.
                         ;; (vconcat-ing onto one vector re-copied the whole
                         ;; queue per chunk — quadratic over a long turn.)
-                        (push ops agentty-grid--queued)
-                        (unless agentty-grid--pending
-                          (setq agentty-grid--pending
-                                (run-with-timer agentty-grid-timer-delay nil
-                                                #'agentty-grid--flush buf))))
-                    (agentty-grid--apply ops)))))
-          (error (message "agentty-grid filter: %S" err)))))))
+                        (push ops xibe-grid--queued)
+                        (unless xibe-grid--pending
+                          (setq xibe-grid--pending
+                                (run-with-timer xibe-grid-timer-delay nil
+                                                #'xibe-grid--flush buf))))
+                    (xibe-grid--apply ops)))))
+          (error (message "xibe-grid filter: %S" err)))))))
 
-(defun agentty-grid--apply (ops)
+(defun xibe-grid--apply (ops)
   "Replay OPS under inhibit-redisplay, then keep tail-following windows down."
-  (agentty-grid--apply-chunks (list ops)))
+  (xibe-grid--apply-chunks (list ops)))
 
-(defun agentty-grid--reconcile-views (&optional old-max)
+(defun xibe-grid--reconcile-views (&optional old-max)
   "Re-attach + pin every window that should follow the tail.  IDEMPOTENT.
 Called after each replay batch AND from the heartbeat timer, so no
 wedged view state can persist: a batch that lands mid-gesture defers
@@ -525,7 +525,7 @@ from the heartbeat it defaults to the current end."
          (tails (cl-remove-if-not
                  (lambda (w)
                    (or (>= (window-point w) old-max)
-                       (and (agentty-grid--wheel-quiet-p)
+                       (and (xibe-grid--wheel-quiet-p)
                             ;; only meaningful when content overflows the
                             ;; window — in a fully-visible buffer every
                             ;; window is trivially "near the end" and a
@@ -554,7 +554,7 @@ from the heartbeat it defaults to the current end."
       ;; rendered row is taller than the metric assumes, so the pin
       ;; overshot and the composer sat clipped below the window.  Only
       ;; while wheel-quiet — never during a gesture.
-      (when (agentty-grid--wheel-quiet-p)
+      (when (xibe-grid--wheel-quiet-p)
         (ignore-errors
           (with-selected-window w
             (save-excursion
@@ -563,10 +563,10 @@ from the heartbeat it defaults to the current end."
         (unless (zerop (window-vscroll w))
           (set-window-vscroll w 0))))))
 
-(defun agentty-grid--apply-chunks (chunks)
+(defun xibe-grid--apply-chunks (chunks)
   "Replay CHUNKS (list of op vectors, oldest first) as ONE update.
 No scroll management: the buffer is simply filled and Emacs owns the
-view; `agentty-grid--reconcile-views' (also driven by the heartbeat)
+view; `xibe-grid--reconcile-views' (also driven by the heartbeat)
 handles tail follow."
   (let* ((inhibit-read-only t)
          (inhibit-modification-hooks t)
@@ -581,7 +581,7 @@ handles tail follow."
       ;; the selected window's scroll target.
       (save-excursion
         (dolist (ops chunks)
-          (agentty-grid--replay ops))
+          (xibe-grid--replay ops))
         ;; TRIM the trailing pad — but NEVER into committed history.  The
         ;; trim previously ignored the home marker: committing blank rows
         ;; (maya commits whatever scrolled off, blanks included) left
@@ -589,41 +589,41 @@ handles tail follow."
         ;; marker collapsed backwards.  From then on every live row sat N
         ;; rows higher than maya's committed-row accounting — permanent
         ;; row-offset corruption of the composer/status bar (oracle-caught).
-        (let ((home (agentty-grid--home-pos)))
+        (let ((home (xibe-grid--home-pos)))
           (goto-char (point-max))
           (skip-chars-backward " \t\n")
           (end-of-line)
           (let ((keep (max (point) home)))
             (when (< keep (point-max))
               (delete-region keep (point-max)))))))
-    (agentty-grid--reconcile-views old-max)
+    (xibe-grid--reconcile-views old-max)
     ;; Fresh output landed: (re)arm the self-quiescing reconcile heartbeat so
     ;; a scroll-frenzy fixup still fires if the stream pauses right now.  When
     ;; output stops the heartbeat cancels itself after a few quiet beats.
-    (agentty-grid--kick-heartbeat)))
+    (xibe-grid--kick-heartbeat)))
 
-(defun agentty-grid--flush (buf)
+(defun xibe-grid--flush (buf)
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (setq agentty-grid--pending nil)
-      (let ((chunks (nreverse agentty-grid--queued)))
-        (setq agentty-grid--queued nil)
+      (setq xibe-grid--pending nil)
+      (let ((chunks (nreverse xibe-grid--queued)))
+        (setq xibe-grid--queued nil)
         (condition-case err
-            (agentty-grid--apply-chunks chunks)
-          (error (message "agentty-grid replay: %S" err)))))))
+            (xibe-grid--apply-chunks chunks)
+          (error (message "xibe-grid replay: %S" err)))))))
 
-(defun agentty-grid--sentinel (proc _event)
+(defun xibe-grid--sentinel (proc _event)
   (unless (process-live-p proc)
     (let ((buf (process-buffer proc)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (let ((inhibit-read-only t))
             (goto-char (point-max))
-            (insert "\n[agentty exited]\n")))))))
+            (insert "\n[xibe exited]\n")))))))
 
 ;;;; input ---------------------------------------------------------------------
 
-(defun agentty-grid--decompose (k)
+(defun xibe-grid--decompose (k)
   "Return (BASIC . MODS) for key event K.
 `event-basic-type' returns NIL for shift-modified SYMBOL events
 (S-return, S-up, S-f5 — it only strips C-/M- from symbol names), which
@@ -639,24 +639,24 @@ is precisely why S-Tab was dead.  Parse the symbol name ourselves."
         (cons (intern name) mods))
     (cons (event-basic-type k) (event-modifiers k))))
 
-(defun agentty-grid--mod-code (mods)
+(defun xibe-grid--mod-code (mods)
   "xterm modifier parameter for MODS (1 = none): 1+shift +2*alt +4*ctrl."
   (+ 1
      (if (memq 'shift mods) 1 0)
      (if (memq 'meta mods) 2 0)
      (if (memq 'control mods) 4 0)))
 
-(defun agentty-grid--key->bytes (k)
+(defun xibe-grid--key->bytes (k)
   "Encode key event K to terminal bytes.  Never throws.
 Handles MODIFIED special keys generally (S-tab, C-up, M-left,
 S-return, C-delete, …): the [t] catch-all blocks Emacs's own
 function-key-map downgrades (S-tab→backtab etc.), so events arrive
 here with modifiers attached and must be encoded, not dropped — a
 pcase over bare symbols silently ate every one of them."
-  (let* ((dec   (agentty-grid--decompose k))
+  (let* ((dec   (xibe-grid--decompose k))
          (basic (car dec))
          (mods  (cdr dec))
-         (mc    (agentty-grid--mod-code mods)))
+         (mc    (xibe-grid--mod-code mods)))
     (cond
      ;; ── character keys ──
      ((integerp basic)
@@ -723,7 +723,7 @@ pcase over bare symbols silently ate every one of them."
         (_ "")))
      (t ""))))
 
-(defun agentty-grid--send-key ()
+(defun xibe-grid--send-key ()
   (interactive)
   ;; Guard: any mouse-ish event that reaches us through a path the unbind
   ;; list missed (new event variants, pixel-scroll's remaps, …) must NOT be
@@ -737,27 +737,27 @@ pcase over bare symbols silently ate every one of them."
                    (mouse-event-p ev))))
         (let ((cmd (lookup-key (current-global-map) (vector ev) t)))
           (when (commandp cmd) (call-interactively cmd)))
-      (when (process-live-p agentty-grid--proc)
+      (when (process-live-p xibe-grid--proc)
         (let ((out ""))
           (cl-loop for k across (this-command-keys-vector) do
-                   (setq out (concat out (agentty-grid--key->bytes k))))
+                   (setq out (concat out (xibe-grid--key->bytes k))))
           (when (> (length out) 0)
-            (process-send-string agentty-grid--proc out)))))))
+            (process-send-string xibe-grid--proc out)))))))
 
-(defun agentty-grid--send-cx ()
+(defun xibe-grid--send-cx ()
   "Send a literal C-x (C-x is the Emacs prefix here)."
   (interactive)
-  (when (process-live-p agentty-grid--proc)
-    (process-send-string agentty-grid--proc (string 24))))
+  (when (process-live-p xibe-grid--proc)
+    (process-send-string xibe-grid--proc (string 24))))
 
-(defvar agentty-grid-mode-map
+(defvar xibe-grid-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map [t] #'agentty-grid--send-key)
+    (define-key map [t] #'xibe-grid--send-key)
     (dotimes (i 128)
-      (unless (= i 24) (define-key map (vector i) #'agentty-grid--send-key)))
+      (unless (= i 24) (define-key map (vector i) #'xibe-grid--send-key)))
     (dolist (sym '(return tab backtab backspace delete escape
                    up down left right home end prior next insert C-return))
-      (define-key map (vector sym) #'agentty-grid--send-key))
+      (define-key map (vector sym) #'xibe-grid--send-key))
     ;; Mouse and wheel must reach Emacs so scrolling works.  CRUCIALLY this
     ;; includes the DOUBLE-/TRIPLE- variants: rapid wheel notches get
     ;; click-count modifiers (double-wheel-up, triple-wheel-up, …).  An
@@ -789,20 +789,20 @@ pcase over bare symbols silently ate every one of them."
     (define-key map [S-end]   #'end-of-buffer)
     (define-key map (kbd "C-x o") #'other-window)
     (define-key map (kbd "C-x b") #'switch-to-buffer)
-    (define-key map (kbd "C-x C-x") #'agentty-grid--send-cx)
+    (define-key map (kbd "C-x C-x") #'xibe-grid--send-cx)
     map)
-  "Keymap for `agentty-grid-mode'.")
+  "Keymap for `xibe-grid-mode'.")
 
 ;;;; mode ----------------------------------------------------------------------
 
-(defun agentty-grid--apply-scroll-bars ()
+(defun xibe-grid--apply-scroll-bars ()
   "Give windows showing this buffer a right-hand scroll bar (idempotent)."
   (dolist (win (get-buffer-window-list (current-buffer) nil t))
     (when (and (window-live-p win)
                (not (eq (nth 2 (window-scroll-bars win)) 'right)))
       (ignore-errors (set-window-scroll-bars win nil 'right nil nil t)))))
 
-(defun agentty-grid--clamp-scroll (win)
+(defun xibe-grid--clamp-scroll (win)
   "Clamp WIN so it can never scroll past the last content row.
 Runs from `pre-redisplay-functions' — BEFORE the window is painted,
 the same moment redisplay clamps the top edge (window-start simply
@@ -817,7 +817,7 @@ overscrolled start is fixed before any frame is drawn."
              ;; pixel-scroll flings END with residual nonzero vscroll, so a
              ;; zero-vscroll gate reads as "gesture forever" and the clamp
              ;; never fires (the residual-vscroll trap, third occurrence).
-             (agentty-grid--wheel-quiet-p))
+             (xibe-grid--wheel-quiet-p))
     (let* ((eff-end (save-excursion
                       (goto-char (point-max))
                       (skip-chars-backward " \t\n")
@@ -835,15 +835,15 @@ overscrolled start is fixed before any frame is drawn."
         (set-window-start win max-start t)
         (set-window-vscroll win 0)))))
 
-(define-derived-mode agentty-grid-mode special-mode "agentty"
-  "Major mode for an agentty session decoded from its inline ANSI stream."
+(define-derived-mode xibe-grid-mode special-mode "xibe"
+  "Major mode for an xibe session decoded from its inline ANSI stream."
   (setq-local truncate-lines t
               buffer-read-only t
               cursor-in-non-selected-windows nil
               show-trailing-whitespace nil
-              cursor-type nil            ; agentty draws its own caret cell
+              cursor-type nil            ; xibe draws its own caret cell
               global-hl-line-mode nil)
-  ;; Terminal metrics: the pin/clamp math and agentty's own row layout
+  ;; Terminal metrics: the pin/clamp math and xibe's own row layout
   ;; assume uniform line height — a global line-spacing (init sets 2) makes
   ;; every rendered row taller than the char metric and breaks "N rows fit
   ;; in a body-height-N window".  A terminal grid wants dense lines anyway.
@@ -889,124 +889,124 @@ overscrolled start is fixed before any frame is drawn."
   ;; there and are never touched.  No latches, no timers, no view fixups.
   (setq-local window-point-insertion-type t)
   ;; Global, cheap wheel stamp — gates tail re-attachment only.
-  (add-hook 'pre-command-hook #'agentty-grid--note-wheel)
+  (add-hook 'pre-command-hook #'xibe-grid--note-wheel)
   (setq-local vertical-scroll-bar 'right)
   ;; HARD BOTTOM EDGE: clamp before every repaint (see --clamp-scroll).
-  (add-hook 'pre-redisplay-functions #'agentty-grid--clamp-scroll nil t)
-  (agentty-grid--apply-scroll-bars)
-  (add-hook 'kill-buffer-hook #'agentty-grid--on-kill nil t)
-  (add-hook 'window-size-change-functions #'agentty-grid--on-size nil t))
+  (add-hook 'pre-redisplay-functions #'xibe-grid--clamp-scroll nil t)
+  (xibe-grid--apply-scroll-bars)
+  (add-hook 'kill-buffer-hook #'xibe-grid--on-kill nil t)
+  (add-hook 'window-size-change-functions #'xibe-grid--on-size nil t))
 
-(defvar-local agentty-grid--heartbeat nil
+(defvar-local xibe-grid--heartbeat nil
   "Reconcile timer — the deadlock breaker.
 Re-runs the same idempotent view reconciliation the replay path uses, so a
 scroll frenzy that ends exactly when the stream pauses (no further batch to
 run the fixup) still gets re-attached a beat later — a wedged view cannot
-outlive it.  It is NOT a perpetual timer: `agentty-grid--kick-heartbeat'
+outlive it.  It is NOT a perpetual timer: `xibe-grid--kick-heartbeat'
 arms it when a batch lands, and it CANCELS ITSELF after a few quiet beats,
 so an idle panel makes zero timer wakeups (battery / quiescence).")
 
-(defvar-local agentty-grid--hb-idle 0
+(defvar-local xibe-grid--hb-idle 0
   "Consecutive heartbeat ticks with no intervening output batch.")
 
-(defconst agentty-grid--hb-quiet-beats 3
+(defconst xibe-grid--hb-quiet-beats 3
   "Stop the heartbeat after this many ticks with no new output.")
 
-(defun agentty-grid--kick-heartbeat ()
+(defun xibe-grid--kick-heartbeat ()
   "Note fresh output and ensure the reconcile heartbeat is running.
 Called from the apply path.  Cheap and idempotent: resets the idle count
 and arms a repeating timer only if one is not already live."
-  (setq agentty-grid--hb-idle 0)
-  (unless (timerp agentty-grid--heartbeat)
-    (setq agentty-grid--heartbeat
-          (run-with-timer 0.5 0.5 #'agentty-grid--heartbeat-fn (current-buffer)))))
+  (setq xibe-grid--hb-idle 0)
+  (unless (timerp xibe-grid--heartbeat)
+    (setq xibe-grid--heartbeat
+          (run-with-timer 0.5 0.5 #'xibe-grid--heartbeat-fn (current-buffer)))))
 
-(defun agentty-grid--heartbeat-fn (buf)
+(defun xibe-grid--heartbeat-fn (buf)
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (if (not (get-buffer-window buf t))
           ;; Hidden: nothing to reconcile and no output to chase — stand down
           ;; entirely; `--kick-heartbeat' will re-arm when output resumes and
           ;; the panel is shown again.
-          (agentty-grid--stop-heartbeat)
+          (xibe-grid--stop-heartbeat)
         (condition-case nil
             (progn
-              (agentty-grid--reconcile-views)
+              (xibe-grid--reconcile-views)
               ;; settle pulse for the gesture-passive bottom clamp: a
               ;; fling that ENDED overscrolled has nothing else to snap
               ;; it back in a quiet pane.
               (dolist (win (get-buffer-window-list buf nil t))
-                (agentty-grid--clamp-scroll win)))
+                (xibe-grid--clamp-scroll win)))
           (error nil))
         ;; Self-quiesce: once the view has been stable for a few beats with no
         ;; new batch, stop the timer so an idle panel is truly idle.
-        (when (>= (cl-incf agentty-grid--hb-idle) agentty-grid--hb-quiet-beats)
-          (agentty-grid--stop-heartbeat))))))
+        (when (>= (cl-incf xibe-grid--hb-idle) xibe-grid--hb-quiet-beats)
+          (xibe-grid--stop-heartbeat))))))
 
-(defun agentty-grid--stop-heartbeat ()
-  (when (timerp agentty-grid--heartbeat)
-    (cancel-timer agentty-grid--heartbeat))
-  (setq agentty-grid--heartbeat nil))
+(defun xibe-grid--stop-heartbeat ()
+  (when (timerp xibe-grid--heartbeat)
+    (cancel-timer xibe-grid--heartbeat))
+  (setq xibe-grid--heartbeat nil))
 
-(defun agentty-grid--on-kill ()
-  (agentty-grid--teardown))
+(defun xibe-grid--on-kill ()
+  (xibe-grid--teardown))
 
-(defun agentty-grid--on-size (frame-or-win)
+(defun xibe-grid--on-size (frame-or-win)
   (when-let ((win (get-buffer-window (current-buffer) t)))
     (when (or (eq frame-or-win (window-frame win)) (eq frame-or-win win))
-      (agentty-grid--sync-size win))))
+      (xibe-grid--sync-size win))))
 
-(defun agentty-grid--sync-size (win)
-  "Push WIN's body size to the pty (agentty re-lays out on SIGWINCH)."
-  (when (and (window-live-p win) (process-live-p agentty-grid--proc))
+(defun xibe-grid--sync-size (win)
+  "Push WIN's body size to the pty (xibe re-lays out on SIGWINCH)."
+  (when (and (window-live-p win) (process-live-p xibe-grid--proc))
     (let ((cols (window-body-width win)) (rows (window-body-height win)))
       (when (and (> cols 0) (> rows 0)
-                 (or (/= cols agentty-grid--cols) (/= rows agentty-grid--rows)))
-        ;; The screen height MUST match what agentty pads to, or the scroll
+                 (or (/= cols xibe-grid--cols) (/= rows xibe-grid--rows)))
+        ;; The screen height MUST match what xibe pads to, or the scroll
         ;; anchor drifts.  Track both here and on the pty.
-        (setq agentty-grid--cols cols agentty-grid--rows rows)
-        (ignore-errors (set-process-window-size agentty-grid--proc rows cols))))))
+        (setq xibe-grid--cols cols xibe-grid--rows rows)
+        (ignore-errors (set-process-window-size xibe-grid--proc rows cols))))))
 
 ;;;; entry point ---------------------------------------------------------------
 
-(defun agentty-grid--teardown ()
+(defun xibe-grid--teardown ()
   "Stop the session owned by the current buffer (process, term, timer).
 Idempotent; used by kill-buffer and by spawn to guarantee a clean slate."
-  (when (timerp agentty-grid--heartbeat)
-    (cancel-timer agentty-grid--heartbeat)
-    (setq agentty-grid--heartbeat nil))
-  (when (timerp agentty-grid--pending)
-    (cancel-timer agentty-grid--pending)
-    (setq agentty-grid--pending nil))
-  (when (process-live-p agentty-grid--proc)
-    (ignore-errors (delete-process agentty-grid--proc)))
-  (when agentty-grid--term
-    (ignore-errors (agentty-grid--free agentty-grid--term))
-    (setq agentty-grid--term nil))
-  (setq agentty-grid--proc nil
-        agentty-grid--queued nil))
+  (when (timerp xibe-grid--heartbeat)
+    (cancel-timer xibe-grid--heartbeat)
+    (setq xibe-grid--heartbeat nil))
+  (when (timerp xibe-grid--pending)
+    (cancel-timer xibe-grid--pending)
+    (setq xibe-grid--pending nil))
+  (when (process-live-p xibe-grid--proc)
+    (ignore-errors (delete-process xibe-grid--proc)))
+  (when xibe-grid--term
+    (ignore-errors (xibe-grid--free xibe-grid--term))
+    (setq xibe-grid--term nil))
+  (setq xibe-grid--proc nil
+        xibe-grid--queued nil))
 
-(defun agentty-grid--enforce-singleton (keep)
-  "There can be only one agentty session.  Kill every grid session
+(defun xibe-grid--enforce-singleton (keep)
+  "There can be only one xibe session.  Kill every grid session
 buffer other than KEEP — covers renamed buffers, strays from crashed
 sessions, and any path that made a second grid buffer."
   (dolist (b (buffer-list))
     (when (and (not (eq b keep))
                (buffer-live-p b)
-               (eq (buffer-local-value 'major-mode b) 'agentty-grid-mode))
-      (with-current-buffer b (agentty-grid--teardown))
+               (eq (buffer-local-value 'major-mode b) 'xibe-grid-mode))
+      (with-current-buffer b (xibe-grid--teardown))
       (kill-buffer b))))
 
-(defun agentty-grid-spawn (buf program args cwd win)
-  "Run agentty in BUF, decoding its inline ANSI in C.
+(defun xibe-grid-spawn (buf program args cwd win)
+  "Run xibe in BUF, decoding its inline ANSI in C.
 SINGLETON: kills any other grid-session buffer and any previous
-session living in BUF before starting — there can be only one agentty."
-  (unless (agentty-grid-available-p)
-    (error "agentty-grid: module not built (run `make' in the agentty-mode dir)"))
-  (agentty-grid--enforce-singleton buf)
+session living in BUF before starting — there can be only one xibe."
+  (unless (xibe-grid-available-p)
+    (error "xibe-grid: module not built (run `make' in the xibe-mode dir)"))
+  (xibe-grid--enforce-singleton buf)
   (with-current-buffer buf
-    (agentty-grid--teardown)   ; re-spawn in same buffer: drop old proc/term
-    (agentty-grid-mode)
+    (xibe-grid--teardown)   ; re-spawn in same buffer: drop old proc/term
+    (xibe-grid-mode)
     (let* ((cols (max 20 (window-body-width win)))
            (rows (max 4 (window-body-height win)))
            (process-connection-type t)
@@ -1017,49 +1017,51 @@ session living in BUF before starting — there can be only one agentty."
             ;; MAYA_FORCE_SYNC: maya's terminal detection gates animation
             ;; quality (33ms vs 100ms streaming tick, reveal-glide) on
             ;; recognising a modern terminal via env markers — which this
-            ;; host doesn't set, so agentty degraded to the Apple-Terminal
+            ;; host doesn't set, so xibe degraded to the Apple-Terminal
             ;; path (the "animation stalls until a keypress" texture).
             ;; Grid frames are applied atomically under inhibit-redisplay,
             ;; strictly better than DEC-2026 sync — declare it.
-            (append (list "AGENTTY_HOST=emacs" "TERM=xterm-256color"
-                          "MAYA_FORCE_SYNC=1")
+            ;; AGENTTY_HOST: binaries released before the rename (when xibe
+            ;; was agentty, e.g. an `agentty' on PATH) only read that name.
+            (append (list "XIBE_HOST=emacs" "AGENTTY_HOST=emacs"
+                          "TERM=xterm-256color" "MAYA_FORCE_SYNC=1")
                     process-environment)))
       (let ((inhibit-read-only t)) (erase-buffer))
-      (when agentty-grid--home (set-marker agentty-grid--home nil))
-      (setq agentty-grid--term (agentty-grid--new)
-            agentty-grid--cols cols
-            agentty-grid--rows rows
-            agentty-grid--queued nil
-            agentty-grid--home nil
-            agentty-grid--surface 0)
+      (when xibe-grid--home (set-marker xibe-grid--home nil))
+      (setq xibe-grid--term (xibe-grid--new)
+            xibe-grid--cols cols
+            xibe-grid--rows rows
+            xibe-grid--queued nil
+            xibe-grid--home nil
+            xibe-grid--surface 0)
       (let ((proc (make-process
-                   :name "agentty" :buffer buf
+                   :name "xibe" :buffer buf
                    :command (cons program args)
                    :connection-type 'pty
                    :coding 'binary
                    :noquery t
-                   :filter #'agentty-grid--filter
-                   :sentinel #'agentty-grid--sentinel)))
-        (setq agentty-grid--proc proc)
+                   :filter #'xibe-grid--filter
+                   :sentinel #'xibe-grid--sentinel)))
+        (setq xibe-grid--proc proc)
         ;; No perpetual timer: the heartbeat is armed on demand by
-        ;; `agentty-grid--kick-heartbeat' when output lands, and it cancels
+        ;; `xibe-grid--kick-heartbeat' when output lands, and it cancels
         ;; itself once the view settles.  Clear any stale one from a restart.
-        (agentty-grid--stop-heartbeat)
+        (xibe-grid--stop-heartbeat)
         (set-process-query-on-exit-flag proc nil)
         (set-process-coding-system proc 'binary 'binary)
         (ignore-errors (set-process-window-size proc rows cols)))
       buf)))
 
-(defun agentty-grid-send-string (buf string)
-  "Type STRING into BUF's agentty session."
+(defun xibe-grid-send-string (buf string)
+  "Type STRING into BUF's xibe session."
   (with-current-buffer buf
-    (when (process-live-p agentty-grid--proc)
-      (process-send-string agentty-grid--proc string))))
+    (when (process-live-p xibe-grid--proc)
+      (process-send-string xibe-grid--proc string))))
 
-(defun agentty-grid-live-p (buf)
-  "Non-nil if BUF has a live agentty process."
+(defun xibe-grid-live-p (buf)
+  "Non-nil if BUF has a live xibe process."
   (and (buffer-live-p buf)
-       (process-live-p (buffer-local-value 'agentty-grid--proc buf))))
+       (process-live-p (buffer-local-value 'xibe-grid--proc buf))))
 
-(provide 'agentty-grid)
-;;; agentty-grid.el ends here
+(provide 'xibe-grid)
+;;; xibe-grid.el ends here

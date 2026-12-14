@@ -1,4 +1,4 @@
-;;; agentty-explorer.el --- Zed-style file-tree sidebar  -*- lexical-binding: t; -*-
+;;; xibe-explorer.el --- Zed-style file-tree sidebar  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
@@ -20,69 +20,69 @@
 
 ;;; Code:
 
-(require 'agentty-workspace)
-(require 'agentty-layout)
+(require 'xibe-workspace)
+(require 'xibe-layout)
 (require 'subr-x)
 (require 'filenotify)
 
 ;;;; faces ---------------------------------------------------------------------
 
-(defface agentty-explorer-dir
+(defface xibe-explorer-dir
   '((t :inherit font-lock-function-name-face :weight semibold))
-  "Directories." :group 'agentty)
-(defface agentty-explorer-file '((t :inherit default))
-  "Files." :group 'agentty)
-(defface agentty-explorer-chevron '((t :inherit shadow))
-  "Expand/collapse chevrons." :group 'agentty)
-(defface agentty-explorer-guide
+  "Directories." :group 'xibe)
+(defface xibe-explorer-file '((t :inherit default))
+  "Files." :group 'xibe)
+(defface xibe-explorer-chevron '((t :inherit shadow))
+  "Expand/collapse chevrons." :group 'xibe)
+(defface xibe-explorer-guide
   '((t :inherit shadow :foreground unspecified))
-  "Indent guides (kept very faint via `agentty-explorer-guide-char')."
-  :group 'agentty)
-(defface agentty-explorer-modified '((t :inherit warning))
-  "Git-modified entries." :group 'agentty)
-(defface agentty-explorer-untracked '((t :inherit success))
-  "Git-untracked entries." :group 'agentty)
-(defface agentty-explorer-ignored '((t :inherit shadow))
-  "Dotfiles and other de-emphasized entries." :group 'agentty)
-(defface agentty-explorer-hover
+  "Indent guides (kept very faint via `xibe-explorer-guide-char')."
+  :group 'xibe)
+(defface xibe-explorer-modified '((t :inherit warning))
+  "Git-modified entries." :group 'xibe)
+(defface xibe-explorer-untracked '((t :inherit success))
+  "Git-untracked entries." :group 'xibe)
+(defface xibe-explorer-ignored '((t :inherit shadow))
+  "Dotfiles and other de-emphasized entries." :group 'xibe)
+(defface xibe-explorer-hover
   '((((background dark))  :background "#2a2a2a")
     (((background light)) :background "#e8e8e8"))
   "Subtle hover highlight for tree entries (calmer than `highlight')."
-  :group 'agentty)
+  :group 'xibe)
 
-(defface agentty-explorer-root
+(defface xibe-explorer-root
   '((t :inherit mode-line-emphasis :weight bold))
-  "Workspace header." :group 'agentty)
+  "Workspace header." :group 'xibe)
 
 ;;;; options -------------------------------------------------------------------
 
-(defcustom agentty-explorer-ignore
+(defcustom xibe-explorer-ignore
   '(".git" ".hg" ".svn" "node_modules" ".DS_Store" "__pycache__"
     ".mypy_cache" ".pytest_cache" ".venv" "target" "dist")
-  "Names hidden from the tree." :type '(repeat string) :group 'agentty)
+  "Names hidden from the tree." :type '(repeat string) :group 'xibe)
 
-(defcustom agentty-explorer-guide-char "│"
+(defcustom xibe-explorer-guide-char "│"
   "Character used for indent guides (\"\" disables them)."
-  :type 'string :group 'agentty)
+  :type 'string :group 'xibe)
 
-(defcustom agentty-explorer-auto-refresh t
+(defcustom xibe-explorer-auto-refresh t
   "Refresh automatically when files change under expanded directories."
-  :type 'boolean :group 'agentty)
+  :type 'boolean :group 'xibe)
 
-(defvar agentty-explorer-buffer-name "*agentty-explorer*")
+(defvar xibe-explorer-buffer-name "*xibe-explorer*")
 
 ;;;; state ---------------------------------------------------------------------
 
-(defvar-local agentty-explorer--expanded nil "Hash: expanded dir paths.")
-(defvar-local agentty-explorer--git nil
+(defvar-local xibe-explorer--expanded nil "Hash: expanded dir paths.")
+(defvar-local xibe-explorer--git nil
   "Hash: path → git state symbol (`modified' or `untracked').")
-(defvar-local agentty-explorer--git-proc nil "In-flight git process.")
-(defvar-local agentty-explorer--watches nil "List of filenotify descriptors.")
-(defvar-local agentty-explorer--refresh-timer nil "Debounce timer.")
+(defvar-local xibe-explorer--git-proc nil "In-flight git process.")
+(defvar-local xibe-explorer--watches nil "List of filenotify descriptors.")
+(defvar-local xibe-explorer--refresh-timer nil "Debounce timer.")
 
 ;;;; git status (async) --------------------------------------------------------
 
-(defun agentty-explorer--parse-git-z (text root)
+(defun xibe-explorer--parse-git-z (text root)
   "Parse NUL-delimited `git status --porcelain -z' TEXT under ROOT.
 Return a hash mapping each dirty path (and its ancestor dirs) to a
 state symbol (`untracked' or `modified').  -z output is neither quoted
@@ -109,18 +109,18 @@ nor escaped, so paths are taken verbatim."
               (setq d (file-name-directory (directory-file-name d))))))))
     tbl))
 
-(defun agentty-explorer--git-refresh (root)
+(defun xibe-explorer--git-refresh (root)
   "Start an async git-status collection for ROOT; repaint colors on arrival."
-  (when (process-live-p agentty-explorer--git-proc)
-    (kill-process agentty-explorer--git-proc))
-  (setq agentty-explorer--git-proc nil)
+  (when (process-live-p xibe-explorer--git-proc)
+    (kill-process xibe-explorer--git-proc))
+  (setq xibe-explorer--git-proc nil)
   (when (file-directory-p (expand-file-name ".git" root))
     (let ((buf (current-buffer))
-          (out (generate-new-buffer " *agentty-git*"))
+          (out (generate-new-buffer " *xibe-git*"))
           (default-directory root))     ; captured by make-process as the cwd
-      (setq agentty-explorer--git-proc
+      (setq xibe-explorer--git-proc
             (make-process
-             :name "agentty-explorer-git" :buffer out :noquery t
+             :name "xibe-explorer-git" :buffer out :noquery t
              :command (list "git" "-C" root "status" "--porcelain" "-z" "-uall")
              :sentinel
              (lambda (proc _ev)
@@ -129,200 +129,200 @@ nor escaped, so paths are taken verbatim."
                      (when (and (eq (process-status proc) 'exit)
                                 (zerop (process-exit-status proc))
                                 (buffer-live-p buf))
-                       (let ((tbl (agentty-explorer--parse-git-z
+                       (let ((tbl (xibe-explorer--parse-git-z
                                    (with-current-buffer (process-buffer proc)
                                      (buffer-substring-no-properties
                                       (point-min) (point-max)))
                                    root)))
                          (with-current-buffer buf
-                           (setq agentty-explorer--git tbl)
-                           (agentty-explorer--repaint-faces))))
+                           (setq xibe-explorer--git tbl)
+                           (xibe-explorer--repaint-faces))))
                    ;; cleanup on EVERY terminal state (exit, kill, error):
                    (when (buffer-live-p (process-buffer proc))
                      (kill-buffer (process-buffer proc)))
-                   (when (eq proc agentty-explorer--git-proc)
-                     (setq agentty-explorer--git-proc nil)))))))
+                   (when (eq proc xibe-explorer--git-proc)
+                     (setq xibe-explorer--git-proc nil)))))))
       out)))
 
-(defun agentty-explorer--face-for (abs dirp)
+(defun xibe-explorer--face-for (abs dirp)
   "Face for entry ABS (directory when DIRP)."
-  (pcase (and agentty-explorer--git
-              (gethash (directory-file-name abs) agentty-explorer--git))
-    ('modified 'agentty-explorer-modified)
-    ('untracked 'agentty-explorer-untracked)
+  (pcase (and xibe-explorer--git
+              (gethash (directory-file-name abs) xibe-explorer--git))
+    ('modified 'xibe-explorer-modified)
+    ('untracked 'xibe-explorer-untracked)
     (_ (cond ((string-prefix-p "." (file-name-nondirectory
                                     (directory-file-name abs)))
-              'agentty-explorer-ignored)
-             (dirp 'agentty-explorer-dir)
-             (t 'agentty-explorer-file)))))
+              'xibe-explorer-ignored)
+             (dirp 'xibe-explorer-dir)
+             (t 'xibe-explorer-file)))))
 
-(defun agentty-explorer--repaint-faces ()
+(defun xibe-explorer--repaint-faces ()
   "Re-face every visible row from the current git table (no re-layout)."
   (let ((inhibit-read-only t))
     (save-excursion
       (goto-char (point-min))
       (while (not (eobp))
-        (when-let* ((abs (get-text-property (point) 'agentty-path)))
-          (let* ((dirp (get-text-property (point) 'agentty-dir))
-                 (face (agentty-explorer--face-for abs dirp))
+        (when-let* ((abs (get-text-property (point) 'xibe-path)))
+          (let* ((dirp (get-text-property (point) 'xibe-dir))
+                 (face (xibe-explorer--face-for abs dirp))
                  (beg (+ (line-beginning-position)
-                         (or (get-text-property (point) 'agentty-name-col) 0))))
+                         (or (get-text-property (point) 'xibe-name-col) 0))))
             (put-text-property beg (line-end-position) 'face face)))
         (forward-line 1)))))
 
 ;;;; tree rendering (incremental) ---------------------------------------------
 
-(defun agentty-explorer--list (dir)
+(defun xibe-explorer--list (dir)
   "Child entries of DIR: dirs first, each case-insensitively sorted."
   (let (dirs files)
     (dolist (name (ignore-errors (directory-files dir nil nil t)))
       (unless (or (member name '("." ".."))
-                  (member name agentty-explorer-ignore))
+                  (member name xibe-explorer-ignore))
         (let ((abs (expand-file-name name dir)))
           (if (file-directory-p abs) (push abs dirs) (push abs files)))))
     (let ((by-name (lambda (a b) (string-lessp (downcase a) (downcase b)))))
       (append (sort dirs by-name) (sort files by-name)))))
 
-(defun agentty-explorer--row (abs depth)
+(defun xibe-explorer--row (abs depth)
   "Return the propertized row string for ABS at DEPTH (with newline)."
   (let* ((dirp (file-directory-p abs))
          (name (file-name-nondirectory (directory-file-name abs)))
-         (open (and dirp (gethash abs agentty-explorer--expanded)))
-         (guide (if (string-empty-p agentty-explorer-guide-char) "  "
-                  (concat (propertize agentty-explorer-guide-char
-                                      'face 'agentty-explorer-guide)
+         (open (and dirp (gethash abs xibe-explorer--expanded)))
+         (guide (if (string-empty-p xibe-explorer-guide-char) "  "
+                  (concat (propertize xibe-explorer-guide-char
+                                      'face 'xibe-explorer-guide)
                           " ")))
          (indent (mapconcat (lambda (_) guide) (number-sequence 1 depth) ""))
          (chevron (propertize (cond ((not dirp) "  ") (open "▾ ") (t "▸ "))
-                              'face 'agentty-explorer-chevron))
+                              'face 'xibe-explorer-chevron))
          (name-col (+ (* 2 depth) 2))
          (label (propertize (concat name (if dirp "/" ""))
-                            'face (agentty-explorer--face-for abs dirp))))
+                            'face (xibe-explorer--face-for abs dirp))))
     ;; hover feedback only — clicks are handled by our own bindings, so no
     ;; follow-link translation is involved (one less moving part).
     (propertize (concat indent
                         (propertize (concat chevron label)
-                                    'mouse-face 'agentty-explorer-hover
+                                    'mouse-face 'xibe-explorer-hover
                                     'pointer 'hand)
                         "\n")
-                'agentty-path abs
-                'agentty-dir dirp
-                'agentty-depth depth
-                'agentty-name-col name-col
+                'xibe-path abs
+                'xibe-dir dirp
+                'xibe-depth depth
+                'xibe-name-col name-col
                 'help-echo (abbreviate-file-name abs))))
 
-(defun agentty-explorer--insert-subtree (dir depth)
+(defun xibe-explorer--insert-subtree (dir depth)
   "Insert rows for DIR's children (recursing into expanded ones) at point."
-  (dolist (child (agentty-explorer--list dir))
-    (insert (agentty-explorer--row child depth))
+  (dolist (child (xibe-explorer--list dir))
+    (insert (xibe-explorer--row child depth))
     (when (and (file-directory-p child)
-               (gethash child agentty-explorer--expanded))
-      (agentty-explorer--insert-subtree child (1+ depth)))))
+               (gethash child xibe-explorer--expanded))
+      (xibe-explorer--insert-subtree child (1+ depth)))))
 
-(defun agentty-explorer--subtree-end ()
+(defun xibe-explorer--subtree-end ()
   "End position of the subtree under the dir row at point."
-  (let ((depth (or (get-text-property (point) 'agentty-depth) 0)))
+  (let ((depth (or (get-text-property (point) 'xibe-depth) 0)))
     (save-excursion
       (forward-line 1)
       (while (and (not (eobp))
-                  (let ((d (get-text-property (point) 'agentty-depth)))
+                  (let ((d (get-text-property (point) 'xibe-depth)))
                     (and d (> d depth))))
         (forward-line 1))
       (point))))
 
-(defun agentty-explorer--toggle-dir ()
+(defun xibe-explorer--toggle-dir ()
   "Expand/collapse the directory row at point, incrementally."
-  (let* ((abs (get-text-property (line-beginning-position) 'agentty-path))
-         (depth (get-text-property (line-beginning-position) 'agentty-depth))
+  (let* ((abs (get-text-property (line-beginning-position) 'xibe-path))
+         (depth (get-text-property (line-beginning-position) 'xibe-depth))
          (inhibit-read-only t))
-    (when (and abs (get-text-property (line-beginning-position) 'agentty-dir))
+    (when (and abs (get-text-property (line-beginning-position) 'xibe-dir))
       (save-excursion
         (beginning-of-line)
-        (if (gethash abs agentty-explorer--expanded)
+        (if (gethash abs xibe-explorer--expanded)
             ;; COLLAPSE: drop the subtree lines, flip the chevron.
             (progn
-              (remhash abs agentty-explorer--expanded)
+              (remhash abs xibe-explorer--expanded)
               (delete-region (save-excursion (forward-line 1) (point))
-                             (agentty-explorer--subtree-end))
+                             (xibe-explorer--subtree-end))
               (delete-region (point) (line-end-position))
               (insert (string-remove-suffix "\n"
-                       (agentty-explorer--row abs depth))))
+                       (xibe-explorer--row abs depth))))
           ;; EXPAND: flip the chevron, splice the children in.
-          (puthash abs t agentty-explorer--expanded)
+          (puthash abs t xibe-explorer--expanded)
           (delete-region (point) (line-end-position))
           (insert (string-remove-suffix "\n"
-                   (agentty-explorer--row abs depth)))
+                   (xibe-explorer--row abs depth)))
           (forward-line 1)
-          (agentty-explorer--insert-subtree abs (1+ depth))))
-      (agentty-explorer--sync-watches))))
+          (xibe-explorer--insert-subtree abs (1+ depth))))
+      (xibe-explorer--sync-watches))))
 
 ;;;; full refresh (path-preserving) -------------------------------------------
 
-(defun agentty-explorer--goto-path (path)
+(defun xibe-explorer--goto-path (path)
   "Move point to PATH's row; return non-nil on success."
   (let ((pos (point-min)) found)
     (while (and (not found)
                 (setq pos (text-property-not-all pos (point-max)
-                                                 'agentty-path nil)))
-      (if (equal (get-text-property pos 'agentty-path) path)
+                                                 'xibe-path nil)))
+      (if (equal (get-text-property pos 'xibe-path) path)
           (setq found pos)
-        (setq pos (or (next-single-property-change pos 'agentty-path)
+        (setq pos (or (next-single-property-change pos 'xibe-path)
                       (point-max)))))
     (when found (goto-char found) (beginning-of-line) t)))
 
-(defun agentty-explorer-refresh ()
+(defun xibe-explorer-refresh ()
   "Repaint the whole tree, keeping point on the same entry."
   (interactive)
-  (let ((buf (get-buffer agentty-explorer-buffer-name)))
+  (let ((buf (get-buffer xibe-explorer-buffer-name)))
     (when buf
       (with-current-buffer buf
-        (let* ((root (agentty-workspace-ensure))
-               (at (get-text-property (line-beginning-position) 'agentty-path))
+        (let* ((root (xibe-workspace-ensure))
+               (at (get-text-property (line-beginning-position) 'xibe-path))
                (start (window-start (get-buffer-window buf t)))
                (inhibit-read-only t))
           (erase-buffer)
           (insert (propertize
-                   (concat "  " (upcase (or (agentty-workspace-name) "")) "\n")
-                   'face 'agentty-explorer-root))
-          (agentty-explorer--insert-subtree root 0)
+                   (concat "  " (upcase (or (xibe-workspace-name) "")) "\n")
+                   'face 'xibe-explorer-root))
+          (xibe-explorer--insert-subtree root 0)
           (goto-char (point-min))
-          (when at (agentty-explorer--goto-path at))
+          (when at (xibe-explorer--goto-path at))
           (when-let* ((win (get-buffer-window buf t)))
             (when start (set-window-start win (min start (point-max)) t)))
-          (agentty-explorer--git-refresh root)
-          (agentty-explorer--sync-watches))))))
+          (xibe-explorer--git-refresh root)
+          (xibe-explorer--sync-watches))))))
 
 ;;;; auto refresh --------------------------------------------------------------
 
-(defun agentty-explorer--schedule-refresh ()
-  (when (and agentty-explorer-auto-refresh
-             (not (timerp agentty-explorer--refresh-timer)))
-    (setq agentty-explorer--refresh-timer
+(defun xibe-explorer--schedule-refresh ()
+  (when (and xibe-explorer-auto-refresh
+             (not (timerp xibe-explorer--refresh-timer)))
+    (setq xibe-explorer--refresh-timer
           (run-with-timer
            0.3 nil
            (lambda (buf)
              (when (buffer-live-p buf)
                (with-current-buffer buf
-                 (setq agentty-explorer--refresh-timer nil)
+                 (setq xibe-explorer--refresh-timer nil)
                  ;; NEVER rebuild the tree under an active scroll: refresh
                  ;; erases + reinserts the whole buffer and restores a
                  ;; stale window-start — mid-gesture that yanks the view
                  ;; (the "buggy scroll" while git/agent activity churned
                  ;; the tree).  Re-check shortly until the wheel is quiet.
-                 (if (agentty-explorer--scroll-quiet-p)
-                     (agentty-explorer-refresh)
-                   (agentty-explorer--schedule-refresh)))))
+                 (if (xibe-explorer--scroll-quiet-p)
+                     (xibe-explorer-refresh)
+                   (xibe-explorer--schedule-refresh)))))
            (current-buffer)))))
 
-(defun agentty-explorer--sync-watches ()
+(defun xibe-explorer--sync-watches ()
   "Watch the root + every expanded dir; drop watches for collapsed ones."
-  (when (and agentty-explorer-auto-refresh (fboundp 'file-notify-add-watch))
-    (mapc #'file-notify-rm-watch agentty-explorer--watches)
-    (setq agentty-explorer--watches nil)
+  (when (and xibe-explorer-auto-refresh (fboundp 'file-notify-add-watch))
+    (mapc #'file-notify-rm-watch xibe-explorer--watches)
+    (setq xibe-explorer--watches nil)
     (let ((buf (current-buffer))
-          (dirs (cons (agentty-workspace-ensure)
-                      (and agentty-explorer--expanded
-                           (hash-table-keys agentty-explorer--expanded)))))
+          (dirs (cons (xibe-workspace-ensure)
+                      (and xibe-explorer--expanded
+                           (hash-table-keys xibe-explorer--expanded)))))
       (dolist (d dirs)
         (when (file-directory-p d)
           (ignore-errors
@@ -331,108 +331,108 @@ nor escaped, so paths are taken verbatim."
                    (lambda (_ev)
                      (when (buffer-live-p buf)
                        (with-current-buffer buf
-                         (agentty-explorer--schedule-refresh)))))
-                  agentty-explorer--watches)))))))
+                         (xibe-explorer--schedule-refresh)))))
+                  xibe-explorer--watches)))))))
 
 ;;;; actions -------------------------------------------------------------------
 
-(defun agentty-explorer--path-at-point ()
-  (get-text-property (line-beginning-position) 'agentty-path))
+(defun xibe-explorer--path-at-point ()
+  (get-text-property (line-beginning-position) 'xibe-path))
 
-(defun agentty-explorer--dir-at-point ()
+(defun xibe-explorer--dir-at-point ()
   "Directory context for file ops: dir at point, or parent of file at point."
-  (let ((abs (agentty-explorer--path-at-point)))
-    (cond ((null abs) (agentty-workspace-ensure))
-          ((get-text-property (line-beginning-position) 'agentty-dir) abs)
+  (let ((abs (xibe-explorer--path-at-point)))
+    (cond ((null abs) (xibe-workspace-ensure))
+          ((get-text-property (line-beginning-position) 'xibe-dir) abs)
           (t (file-name-directory abs)))))
 
-(defun agentty-explorer-open ()
+(defun xibe-explorer-open ()
   "Open the file at point in the editor area, or toggle the directory."
   (interactive)
-  (let ((abs (agentty-explorer--path-at-point)))
+  (let ((abs (xibe-explorer--path-at-point)))
     (when abs
-      (if (get-text-property (line-beginning-position) 'agentty-dir)
-          (agentty-explorer--toggle-dir)
+      (if (get-text-property (line-beginning-position) 'xibe-dir)
+          (xibe-explorer--toggle-dir)
         (let ((win (or (get-window-with-predicate
                         (lambda (w) (not (window-parameter w 'window-side))))
                        (selected-window))))
           (select-window win)
           (find-file abs))))))
 
-(defun agentty-explorer-toggle-node ()
+(defun xibe-explorer-toggle-node ()
   "TAB: toggle the dir at point (no-op on files)."
   (interactive)
-  (when (get-text-property (line-beginning-position) 'agentty-dir)
-    (agentty-explorer--toggle-dir)))
+  (when (get-text-property (line-beginning-position) 'xibe-dir)
+    (xibe-explorer--toggle-dir)))
 
-(defun agentty-explorer-collapse-all ()
+(defun xibe-explorer-collapse-all ()
   "Collapse every expanded directory."
   (interactive)
-  (clrhash agentty-explorer--expanded)
-  (agentty-explorer-refresh))
+  (clrhash xibe-explorer--expanded)
+  (xibe-explorer-refresh))
 
-(defun agentty-explorer-up ()
+(defun xibe-explorer-up ()
   "Move to the parent directory's row."
   (interactive)
   (let ((depth (or (get-text-property (line-beginning-position)
-                                      'agentty-depth) 0)))
+                                      'xibe-depth) 0)))
     (when (> depth 0)
       (while (and (zerop (forward-line -1))
-                  (let ((d (get-text-property (point) 'agentty-depth)))
+                  (let ((d (get-text-property (point) 'xibe-depth)))
                     (or (null d) (>= d depth))))))))
 
-(defun agentty-explorer-new-file (name)
+(defun xibe-explorer-new-file (name)
   "Create file NAME under the directory at point and open it."
   (interactive (list (read-string "New file: ")))
-  (let ((abs (expand-file-name name (agentty-explorer--dir-at-point))))
+  (let ((abs (expand-file-name name (xibe-explorer--dir-at-point))))
     (make-empty-file abs t)
-    (agentty-explorer-refresh)
-    (agentty-explorer--goto-path abs)
-    (agentty-explorer-open)))
+    (xibe-explorer-refresh)
+    (xibe-explorer--goto-path abs)
+    (xibe-explorer-open)))
 
-(defun agentty-explorer-new-dir (name)
+(defun xibe-explorer-new-dir (name)
   "Create directory NAME under the directory at point."
   (interactive (list (read-string "New directory: ")))
-  (let ((abs (expand-file-name name (agentty-explorer--dir-at-point))))
+  (let ((abs (expand-file-name name (xibe-explorer--dir-at-point))))
     (make-directory abs t)
-    (agentty-explorer-refresh)
-    (agentty-explorer--goto-path abs)))
+    (xibe-explorer-refresh)
+    (xibe-explorer--goto-path abs)))
 
-(defun agentty-explorer-rename ()
+(defun xibe-explorer-rename ()
   "Rename the entry at point."
   (interactive)
-  (when-let* ((abs (agentty-explorer--path-at-point)))
+  (when-let* ((abs (xibe-explorer--path-at-point)))
     (let* ((new (read-string "Rename to: " (file-name-nondirectory
                                             (directory-file-name abs))))
            (dest (expand-file-name new (file-name-directory
                                         (directory-file-name abs)))))
       (rename-file abs dest 1)
-      (agentty-explorer-refresh)
-      (agentty-explorer--goto-path dest))))
+      (xibe-explorer-refresh)
+      (xibe-explorer--goto-path dest))))
 
-(defun agentty-explorer-delete ()
+(defun xibe-explorer-delete ()
   "Delete the entry at point (confirming; dirs go to trash when possible)."
   (interactive)
-  (when-let* ((abs (agentty-explorer--path-at-point)))
+  (when-let* ((abs (xibe-explorer--path-at-point)))
     (when (yes-or-no-p (format "Delete %s? "
                                (file-name-nondirectory
                                 (directory-file-name abs))))
       (if (file-directory-p abs)
           (delete-directory abs t t)
         (delete-file abs t))
-      (agentty-explorer-refresh))))
+      (xibe-explorer-refresh))))
 
-(defun agentty-explorer-copy-path ()
+(defun xibe-explorer-copy-path ()
   "Copy the workspace-relative path of the entry at point."
   (interactive)
-  (when-let* ((abs (agentty-explorer--path-at-point)))
-    (let ((rel (file-relative-name abs (agentty-workspace-ensure))))
+  (when-let* ((abs (xibe-explorer--path-at-point)))
+    (let ((rel (file-relative-name abs (xibe-workspace-ensure))))
       (kill-new rel)
       (message "Copied: %s" rel))))
 
 ;;;; mode ----------------------------------------------------------------------
 
-(defun agentty-explorer--event-path (event)
+(defun xibe-explorer--event-path (event)
   "Return (POS . WINDOW) for the row EVENT landed on, or nil."
   (let* ((end (event-end event))
          (win (posn-window end))
@@ -440,7 +440,7 @@ nor escaped, so paths are taken verbatim."
     (when (and (windowp win) (number-or-marker-p pos))
       (cons pos win))))
 
-(defun agentty-explorer-click (event)
+(defun xibe-explorer-click (event)
   "Zed-like click: files open on single click, directories fold.
 Event-driven — reads the CLICKED position from the event itself, never
 from wherever point happens to be.  Bound to click, drag (a click with
@@ -449,30 +449,30 @@ a few pixels of hand movement arrives as drag-mouse-1 — the classic
 harmless for files and inert for dirs — the first click already
 folded; folding again would \"shake\")."
   (interactive "e")
-  (when-let* ((hit (agentty-explorer--event-path event)))
+  (when-let* ((hit (xibe-explorer--event-path event)))
     (with-selected-window (cdr hit)
       (goto-char (car hit))
       (beginning-of-line)
-      (let ((abs (get-text-property (point) 'agentty-path))
-            (dirp (get-text-property (point) 'agentty-dir))
+      (let ((abs (get-text-property (point) 'xibe-path))
+            (dirp (get-text-property (point) 'xibe-dir))
             (double (memq (car-safe event) '(double-mouse-1 double-drag-mouse-1))))
         (cond
          ((null abs) nil)                       ; header/empty area
          (dirp (unless double                   ; dirs: fold on single only
-                 (agentty-explorer--toggle-dir)))
-         (t (agentty-explorer-open)))))))       ; files: open (idempotent)
+                 (xibe-explorer--toggle-dir)))
+         (t (xibe-explorer-open)))))))       ; files: open (idempotent)
 
-(defvar agentty-explorer-mode-map (make-sparse-keymap)
-  "Keymap for `agentty-explorer-mode'.")
+(defvar xibe-explorer-mode-map (make-sparse-keymap)
+  "Keymap for `xibe-explorer-mode'.")
 
 ;; Bindings live OUTSIDE the defvar deliberately: a defvar body never
 ;; re-evaluates on reload, so a renamed handler leaves live sessions with
 ;; a keymap full of void functions (single click "does nothing" — exactly
 ;; what happened).  Mutating the same keymap object updates every existing
 ;; buffer instantly on reload.
-(let ((m agentty-explorer-mode-map))
-  (define-key m (kbd "RET")   #'agentty-explorer-open)
-  (define-key m (kbd "TAB")   #'agentty-explorer-toggle-node)
+(let ((m xibe-explorer-mode-map))
+  (define-key m (kbd "RET")   #'xibe-explorer-open)
+  (define-key m (kbd "TAB")   #'xibe-explorer-toggle-node)
   ;; CLICKS, the Zed way, robust by construction:
   ;; • down-mouse-1 → mouse-set-point: selects the dock + places point
   ;;   ourselves, so mouse-drag-region never owns the gesture in here;
@@ -481,28 +481,28 @@ folded; folding again would \"shake\")."
   ;; • double-mouse-1 → same handler: harmless re-open for files,
   ;;   inert for dirs (no fold-shake).
   (define-key m [down-mouse-1]   #'mouse-set-point)
-  (define-key m [mouse-1]        #'agentty-explorer-click)
-  (define-key m [drag-mouse-1]   #'agentty-explorer-click)
-  (define-key m [double-mouse-1] #'agentty-explorer-click)
+  (define-key m [mouse-1]        #'xibe-explorer-click)
+  (define-key m [drag-mouse-1]   #'xibe-explorer-click)
+  (define-key m [double-mouse-1] #'xibe-explorer-click)
   (define-key m [triple-mouse-1] #'ignore)
-  (define-key m [mouse-2]        #'agentty-explorer-click)
+  (define-key m [mouse-2]        #'xibe-explorer-click)
   (define-key m (kbd "n")     #'next-line)
   (define-key m (kbd "p")     #'previous-line)
   (define-key m (kbd "j")     #'next-line)
   (define-key m (kbd "k")     #'previous-line)
-  (define-key m (kbd "u")     #'agentty-explorer-up)
-  (define-key m (kbd "c")     #'agentty-explorer-collapse-all)
-  (define-key m (kbd "g")     #'agentty-explorer-refresh)
-  (define-key m (kbd "a")     #'agentty-explorer-new-file)
-  (define-key m (kbd "A")     #'agentty-explorer-new-dir)
-  (define-key m (kbd "r")     #'agentty-explorer-rename)
-  (define-key m (kbd "d")     #'agentty-explorer-delete)
-  (define-key m (kbd "y")     #'agentty-explorer-copy-path)
+  (define-key m (kbd "u")     #'xibe-explorer-up)
+  (define-key m (kbd "c")     #'xibe-explorer-collapse-all)
+  (define-key m (kbd "g")     #'xibe-explorer-refresh)
+  (define-key m (kbd "a")     #'xibe-explorer-new-file)
+  (define-key m (kbd "A")     #'xibe-explorer-new-dir)
+  (define-key m (kbd "r")     #'xibe-explorer-rename)
+  (define-key m (kbd "d")     #'xibe-explorer-delete)
+  (define-key m (kbd "y")     #'xibe-explorer-copy-path)
   (define-key m (kbd "q")     (lambda () (interactive)
-                                (agentty-layout-hide 'explorer))))
+                                (xibe-layout-hide 'explorer))))
 
-(define-derived-mode agentty-explorer-mode special-mode "agentty-Explorer"
-  "Major mode for the agentty file-tree Explorer."
+(define-derived-mode xibe-explorer-mode special-mode "xibe-Explorer"
+  "Major mode for the xibe file-tree Explorer."
   (setq-local buffer-read-only t
               cursor-in-non-selected-windows nil
               ;; NOT nil: with no mode line the tree's text body extends a
@@ -513,8 +513,8 @@ folded; folding again would \"shake\")."
               ;; the same height as the main buffer.
               mode-line-format ""
               truncate-lines t
-              agentty-explorer--expanded (make-hash-table :test 'equal))
-  (agentty-explorer--style-modeline)
+              xibe-explorer--expanded (make-hash-table :test 'equal))
+  (xibe-explorer--style-modeline)
   ;; A tree is not a numbered document.
   (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode 0))
   (setq-local display-line-numbers nil)
@@ -524,41 +524,41 @@ folded; folding again would \"shake\")."
   (hl-line-mode 1)
   ;; Global scroll stamp (wheel follows the mouse — must be global) +
   ;; gesture-aware bottom clamp (see --clamp-scroll).
-  (add-hook 'pre-command-hook #'agentty-explorer--note-scroll)
-  (add-hook 'pre-redisplay-functions #'agentty-explorer--clamp-scroll nil t)
+  (add-hook 'pre-command-hook #'xibe-explorer--note-scroll)
+  (add-hook 'pre-redisplay-functions #'xibe-explorer--clamp-scroll nil t)
   (add-hook 'kill-buffer-hook
             (lambda ()
-              (mapc #'file-notify-rm-watch agentty-explorer--watches)
-              (when (timerp agentty-explorer--refresh-timer)
-                (cancel-timer agentty-explorer--refresh-timer)))
+              (mapc #'file-notify-rm-watch xibe-explorer--watches)
+              (when (timerp xibe-explorer--refresh-timer)
+                (cancel-timer xibe-explorer--refresh-timer)))
             nil t))
 
 ;;;; scroll state --------------------------------------------------------------
 
-(defvar agentty-explorer--last-scroll 0
+(defvar xibe-explorer--last-scroll 0
   "`float-time' of the last scroll input anywhere (global hook).
 Wheel events follow the MOUSE, so they dispatch with an arbitrary
 buffer selected — the stamp must be global (the same lesson as the
 terminal pane's latch).")
 
-(defun agentty-explorer--note-scroll ()
+(defun xibe-explorer--note-scroll ()
   (when (or (and (symbolp this-command) this-command
                  (string-match-p "scroll" (symbol-name this-command)))
             (and (consp last-input-event)
                  (memq (event-basic-type last-input-event)
                        '(wheel-up wheel-down wheel-left wheel-right
                          mouse-4 mouse-5))))
-    (setq agentty-explorer--last-scroll (float-time))))
+    (setq xibe-explorer--last-scroll (float-time))))
 
-(defun agentty-explorer--scroll-quiet-p ()
-  (> (- (float-time) agentty-explorer--last-scroll) 0.3))
+(defun xibe-explorer--scroll-quiet-p ()
+  (> (- (float-time) xibe-explorer--last-scroll) 0.3))
 
 ;;;; overscroll clamp ----------------------------------------------------------
 
-(defvar-local agentty-explorer--settle-timer nil
+(defvar-local xibe-explorer--settle-timer nil
   "Pending settle check for an overscrolled window.")
 
-(defun agentty-explorer--settle (buf)
+(defun xibe-explorer--settle (buf)
   "Clamp BUF's windows now if the gesture ended; else re-check shortly.
 The pre-redisplay clamp is gesture-passive, so a fling can END past the
 edge — and with nothing triggering a redisplay in a quiet tree, the
@@ -567,19 +567,19 @@ pulse: it fires after the latch window, clamps if quiet, or re-arms if
 the user is still scrolling."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (setq agentty-explorer--settle-timer nil)
-      (if (agentty-explorer--scroll-quiet-p)
+      (setq xibe-explorer--settle-timer nil)
+      (if (xibe-explorer--scroll-quiet-p)
           (dolist (win (get-buffer-window-list buf nil t))
-            (agentty-explorer--clamp-scroll win))
-        (agentty-explorer--arm-settle)))))
+            (xibe-explorer--clamp-scroll win))
+        (xibe-explorer--arm-settle)))))
 
-(defun agentty-explorer--arm-settle ()
-  (unless (timerp agentty-explorer--settle-timer)
-    (setq agentty-explorer--settle-timer
-          (run-with-timer 0.35 nil #'agentty-explorer--settle
+(defun xibe-explorer--arm-settle ()
+  (unless (timerp xibe-explorer--settle-timer)
+    (setq xibe-explorer--settle-timer
+          (run-with-timer 0.35 nil #'xibe-explorer--settle
                           (current-buffer)))))
 
-(defun agentty-explorer--clamp-scroll (win)
+(defun xibe-explorer--clamp-scroll (win)
   "Clamp WIN so the tree can never REST past its last row.
 GESTURE-AWARE: while a wheel gesture is in flight (recent scroll input
 or a live pixel-scroll vscroll) the clamp does NOTHING — correcting
@@ -589,7 +589,7 @@ a fling is allowed and settles back within a beat of the gesture
 ending — elastic, like a native tree view."
   (when (and (window-live-p win)
              (eq (window-buffer win) (current-buffer)))
-    (if (not (agentty-explorer--scroll-quiet-p))
+    (if (not (xibe-explorer--scroll-quiet-p))
         ;; gesture in flight: don't touch the window — but ARM the settle
         ;; pulse so the overscroll can't persist once the gesture ends.
         ;; NOTE the gate is wheel-quiet ONLY: gating on zero vscroll too
@@ -597,7 +597,7 @@ ending — elastic, like a native tree view."
         ;; parked nonzero, so the clamp thought a gesture was in flight
         ;; forever and the settle loop re-armed eternally (the same
         ;; residual-vscroll trap as the tail re-attach).
-        (agentty-explorer--arm-settle)
+        (xibe-explorer--arm-settle)
       (let* ((lh (+ (frame-char-height (window-frame win))
                   ;; line-spacing adds per-row pixels (buffer-local or
                   ;; frame default; a float means fraction of char height)
@@ -620,9 +620,9 @@ ending — elastic, like a native tree view."
         (unless (zerop (window-vscroll win t))
           (set-window-vscroll win 0 t))))))
 
-;;;; entry points (stable API used by agentty-layout) --------------------------
+;;;; entry points (stable API used by xibe-layout) --------------------------
 
-(defun agentty-explorer--style-modeline ()
+(defun xibe-explorer--style-modeline ()
   "Make this buffer's modeline a thin, blank, background-colored strip."
   (let ((bg (face-attribute 'default :background nil t)))
     (face-remap-add-relative 'mode-line
@@ -634,46 +634,46 @@ ending — elastic, like a native tree view."
                                :box nil :height 0.4 :overline nil
                                :underline nil))))
 
-(defun agentty-explorer-buffer ()
+(defun xibe-explorer-buffer ()
   "Return the Explorer buffer, creating + rendering it if needed."
-  (let ((buf (get-buffer-create agentty-explorer-buffer-name)))
+  (let ((buf (get-buffer-create xibe-explorer-buffer-name)))
     (with-current-buffer buf
-      (unless (derived-mode-p 'agentty-explorer-mode)
-        (agentty-explorer-mode))
-      (agentty-explorer-refresh))
+      (unless (derived-mode-p 'xibe-explorer-mode)
+        (xibe-explorer-mode))
+      (xibe-explorer-refresh))
     buf))
 
-(defun agentty-explorer-show ()
+(defun xibe-explorer-show ()
   "Show the Explorer dock."
   (interactive)
-  (agentty-layout-show 'explorer (agentty-explorer-buffer) t))
+  (xibe-layout-show 'explorer (xibe-explorer-buffer) t))
 
-(defun agentty-explorer-toggle ()
+(defun xibe-explorer-toggle ()
   "Toggle the Explorer dock."
   (interactive)
-  (agentty-layout-toggle 'explorer #'agentty-explorer-show))
+  (xibe-layout-toggle 'explorer #'xibe-explorer-show))
 
-(defun agentty-explorer-reveal (&optional file)
+(defun xibe-explorer-reveal (&optional file)
   "Reveal FILE (default: current buffer's file) in the Explorer."
   (interactive)
   (let ((file (or file (buffer-file-name))))
     (when file
       (setq file (expand-file-name file))
-      (let ((buf (agentty-explorer-buffer))
-            (root (agentty-workspace-ensure)))
+      (let ((buf (xibe-explorer-buffer))
+            (root (xibe-workspace-ensure)))
         (with-current-buffer buf
           ;; expand every ancestor between root and the file, then refresh
           (let ((d (file-name-directory file)))
             (while (and d (string-prefix-p root d)
                         (> (length d) (length root)))
-              (puthash (directory-file-name d) t agentty-explorer--expanded)
+              (puthash (directory-file-name d) t xibe-explorer--expanded)
               (setq d (file-name-directory (directory-file-name d)))))
-          (agentty-explorer-refresh))
-        (agentty-explorer-show)
+          (xibe-explorer-refresh))
+        (xibe-explorer-show)
         (with-current-buffer buf
-          (agentty-explorer--goto-path file)
+          (xibe-explorer--goto-path file)
           (when-let* ((win (get-buffer-window buf t)))
             (set-window-point win (point))))))))
 
-(provide 'agentty-explorer)
-;;; agentty-explorer.el ends here
+(provide 'xibe-explorer)
+;;; xibe-explorer.el ends here

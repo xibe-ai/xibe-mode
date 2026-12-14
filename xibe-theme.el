@@ -1,38 +1,38 @@
-;;; agentty-theme.el --- Modeline + face polish for the Zed feel  -*- lexical-binding: t; -*-
+;;; xibe-theme.el --- Modeline + face polish for the Zed feel  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
 ;; Small, optional cosmetic layer: a minimal modeline and clean editor tabs so
 ;; the frame reads like Zed.  No color theme is imposed -- it inherits the
-;; user's, only tightening chrome.  Toggled by `agentty-theme-apply' /
-;; `agentty-theme-restore', which `agentty-mode' calls.
+;; user's, only tightening chrome.  Toggled by `xibe-theme-apply' /
+;; `xibe-theme-restore', which `xibe-mode' calls.
 
 ;;; Code:
 
 (require 'tab-line nil t)
 
-(defcustom agentty-tabs t
+(defcustom xibe-tabs t
   "When non-nil, show Zed-style editor tabs via `tab-line-mode'."
-  :type 'boolean :group 'agentty)
+  :type 'boolean :group 'xibe)
 
-(defcustom agentty-minimal-modeline t
-  "When non-nil, use a compact agentty modeline in editor buffers."
-  :type 'boolean :group 'agentty)
+(defcustom xibe-minimal-modeline t
+  "When non-nil, use a compact xibe modeline in editor buffers."
+  :type 'boolean :group 'xibe)
 
-(defcustom agentty-block-cursor t
+(defcustom xibe-block-cursor t
   "When non-nil, use a solid block cursor (the Zed/terminal look)."
-  :type 'boolean :group 'agentty)
+  :type 'boolean :group 'xibe)
 
-(defcustom agentty-ui-font-scale 0.9
-  "Scale factor for the WHOLE UI font, applied frame-wide by `agentty-mode'.
+(defcustom xibe-ui-font-scale 0.9
+  "Scale factor for the WHOLE UI font, applied frame-wide by `xibe-mode'.
 1.0 leaves the font untouched; 0.9 is one step smaller.  Because every
 window inherits the `default' face, this shrinks the editor, the Explorer,
-the agentty dock, and the minibuffer uniformly.  Reverted on mode off."
-  :type 'number :group 'agentty)
+the xibe dock, and the minibuffer uniformly.  Reverted on mode off."
+  :type 'number :group 'xibe)
 
 ;;;; tabs (Zed look) -----------------------------------------------------------
 
-(defun agentty-theme--shade (hex delta)
+(defun xibe-theme--shade (hex delta)
   "Lighten (+) or darken (-) HEX color by DELTA (0-100 scale-ish)."
   (if (and (stringp hex) (string-prefix-p "#" hex) (= (length hex) 7))
       (apply #'format "#%02x%02x%02x"
@@ -44,7 +44,7 @@ the agentty dock, and the minibuffer uniformly.  Reverted on mode off."
     hex))
 
 
-(defun agentty-theme--tab-name (buffer &optional _bufs)
+(defun xibe-theme--tab-name (buffer &optional _bufs)
   "Tab label: \" ● name \" when modified, padded for breathing room."
   (let ((name (buffer-name buffer)))
     (concat " "
@@ -53,7 +53,7 @@ the agentty dock, and the minibuffer uniformly.  Reverted on mode off."
                 "● " "")
             name " ")))
 
-(defun agentty-theme--style-tabs ()
+(defun xibe-theme--style-tabs ()
   "Restyle tab-line into flat, quiet, Zed-like tabs.
 Derives colors from the CURRENT theme so it works on any palette:
 active tab = editor background (reads as part of the buffer);
@@ -66,7 +66,7 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
     (ignore strip)
     ;; the bar behind the tabs: slightly offset from the editor bg
     (set-face-attribute 'tab-line nil
-                        :background (agentty-theme--shade bg -6)
+                        :background (xibe-theme--shade bg -6)
                         :foreground dim
                         :height 0.95
                         :box nil :inherit nil)
@@ -77,27 +77,27 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
                         :box `(:line-width (6 . 3) :color ,bg))
     ;; other tabs: quiet, flat
     (set-face-attribute 'tab-line-tab nil
-                        :background (agentty-theme--shade bg -6)
+                        :background (xibe-theme--shade bg -6)
                         :foreground dim
                         :box `(:line-width (6 . 3)
-                               :color ,(agentty-theme--shade bg -6)))
+                               :color ,(xibe-theme--shade bg -6)))
     (set-face-attribute 'tab-line-tab-inactive nil
                         :inherit 'tab-line-tab :background 'unspecified)
     (when (facep 'tab-line-highlight)   ; hover
       (set-face-attribute 'tab-line-highlight nil
-                          :background (agentty-theme--shade bg 8)
+                          :background (xibe-theme--shade bg 8)
                           :foreground fg :box nil)))
   (setq tab-line-close-button-show nil        ; Zed shows × on hover only;
         tab-line-new-button-show nil          ; Emacs can't — cleaner without
         tab-line-separator ""
-        tab-line-tab-name-function #'agentty-theme--tab-name))
+        tab-line-tab-name-function #'xibe-theme--tab-name))
 
-(defvar agentty-theme--saved nil "Saved settings for restore.")
+(defvar xibe-theme--saved nil "Saved settings for restore.")
 
-(defun agentty-theme--branch ()
+(defun xibe-theme--branch ()
   "Current git branch, cached per buffer (cheap modeline)."
-  (or (and (boundp 'agentty-theme--branch-cache) agentty-theme--branch-cache)
-      (setq-local agentty-theme--branch-cache
+  (or (and (boundp 'xibe-theme--branch-cache) xibe-theme--branch-cache)
+      (setq-local xibe-theme--branch-cache
                   (or (when-let* ((f (or buffer-file-name default-directory))
                                   (b (ignore-errors
                                        (car (process-lines
@@ -107,58 +107,58 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
                         (concat " " b))   ; git-branch glyph if font has it
                       ""))))
 
-(defun agentty-theme--breadcrumb ()
+(defun xibe-theme--breadcrumb ()
   "Workspace-relative path of the current file (Zed's breadcrumb)."
   (if-let* ((f buffer-file-name)
-            (root (and (boundp 'agentty-workspace-root)
-                       agentty-workspace-root)))
+            (root (and (boundp 'xibe-workspace-root)
+                       xibe-workspace-root)))
       (if (string-prefix-p root (expand-file-name f))
           (string-join (split-string (file-relative-name f root) "/") " › ")
         (buffer-name))
     (buffer-name)))
 
-(defun agentty-theme--mode-line ()
+(defun xibe-theme--mode-line ()
   "A compact Zed-ish modeline: ● name › path • branch • ln:col • mode."
   '("%e" " "
     (:eval (if (buffer-modified-p) (propertize "● " 'face 'warning) "  "))
-    (:eval (propertize (agentty-theme--breadcrumb) 'face 'mode-line-buffer-id))
+    (:eval (propertize (xibe-theme--breadcrumb) 'face 'mode-line-buffer-id))
     "  "
-    (:eval (propertize (agentty-theme--branch) 'face 'shadow))
+    (:eval (propertize (xibe-theme--branch) 'face 'shadow))
     "  "
     (:eval (propertize (format "%d:%d" (line-number-at-pos) (current-column))
                        'face 'shadow))
     "  "
     (:eval (propertize (format-mode-line mode-name) 'face 'shadow))
     "  "
-    (:eval (when (fboundp 'agentty-workspace-name)
-             (when-let ((n (agentty-workspace-name)))
+    (:eval (when (fboundp 'xibe-workspace-name)
+             (when-let ((n (xibe-workspace-name)))
                (propertize (concat " " n) 'face 'shadow))))))
 
-(defun agentty-theme-apply ()
-  "Apply agentty cosmetic tweaks."
-  (unless agentty-theme--saved
-    (setq agentty-theme--saved
+(defun xibe-theme-apply ()
+  "Apply xibe cosmetic tweaks."
+  (unless xibe-theme--saved
+    (setq xibe-theme--saved
           (list :tab-line global-tab-line-mode
                 :ml (default-value 'mode-line-format)
                 :cursor (default-value 'cursor-type)
                 :font-height (face-attribute 'default :height nil t))))
   ;; Whole-UI font size: scale the `default' face height once, frame-wide.
   ;; Every window/dock inherits `default', so this shrinks the editor, the
-  ;; Explorer, the agentty pane and the minibuffer together.  Guarded so a
+  ;; Explorer, the xibe pane and the minibuffer together.  Guarded so a
   ;; scale of 1.0 (or a non-integer saved height) is a no-op.
-  (let ((base (plist-get agentty-theme--saved :font-height)))
-    (when (and (numberp agentty-ui-font-scale)
-               (/= agentty-ui-font-scale 1.0)
+  (let ((base (plist-get xibe-theme--saved :font-height)))
+    (when (and (numberp xibe-ui-font-scale)
+               (/= xibe-ui-font-scale 1.0)
                (integerp base) (> base 0))
       (set-face-attribute 'default nil
-                          :height (max 1 (round (* base agentty-ui-font-scale))))))
-  (when (and agentty-tabs (fboundp 'global-tab-line-mode))
+                          :height (max 1 (round (* base xibe-ui-font-scale))))))
+  (when (and xibe-tabs (fboundp 'global-tab-line-mode))
     (global-tab-line-mode 1)
-    (agentty-theme--style-tabs))
-  (when agentty-minimal-modeline
-    (setq-default mode-line-format (agentty-theme--mode-line)))
+    (xibe-theme--style-tabs))
+  (when xibe-minimal-modeline
+    (setq-default mode-line-format (xibe-theme--mode-line)))
   ;; Solid block cursor, steady (no blink) — the Zed/terminal look.
-  (when agentty-block-cursor
+  (when xibe-block-cursor
     (setq-default cursor-type 'box)
     (when (fboundp 'blink-cursor-mode) (blink-cursor-mode -1)))
   ;; ── quiet chrome ──
@@ -183,18 +183,18 @@ inactive tabs recede into a slightly darker strip; no boxes, no 3-D."
   (when (fboundp 'pixel-scroll-precision-mode)
     (pixel-scroll-precision-mode 1)))
 
-(defun agentty-theme-restore ()
-  "Undo agentty cosmetic tweaks."
-  (when agentty-theme--saved
+(defun xibe-theme-restore ()
+  "Undo xibe cosmetic tweaks."
+  (when xibe-theme--saved
     (when (fboundp 'global-tab-line-mode)
-      (global-tab-line-mode (if (plist-get agentty-theme--saved :tab-line) 1 -1)))
-    (setq-default mode-line-format (plist-get agentty-theme--saved :ml))
-    (setq-default cursor-type (or (plist-get agentty-theme--saved :cursor) t))
+      (global-tab-line-mode (if (plist-get xibe-theme--saved :tab-line) 1 -1)))
+    (setq-default mode-line-format (plist-get xibe-theme--saved :ml))
+    (setq-default cursor-type (or (plist-get xibe-theme--saved :cursor) t))
     ;; restore the original whole-UI font height
-    (let ((h (plist-get agentty-theme--saved :font-height)))
+    (let ((h (plist-get xibe-theme--saved :font-height)))
       (when (integerp h)
         (set-face-attribute 'default nil :height h)))
-    (setq agentty-theme--saved nil)))
+    (setq xibe-theme--saved nil)))
 
-(provide 'agentty-theme)
-;;; agentty-theme.el ends here
+(provide 'xibe-theme)
+;;; xibe-theme.el ends here

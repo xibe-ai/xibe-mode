@@ -1,8 +1,8 @@
 # Byte-compiled Emacs Lisp
 *.elc
 
-# Native module build artifact (built from src/agentty-grid.c via `make`)
-agentty-grid.so
+# Native module build artifact (built from src/xibe-grid.c via `make`)
+xibe-grid.so
 
 # Emacs backups / autosaves / lockfiles
 *~

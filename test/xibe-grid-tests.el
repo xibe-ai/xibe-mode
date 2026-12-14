@@ -2,11 +2,11 @@
 ;; ORACLE: random frame sequences through the REAL decoder+replay vs a
 ;; trivial reference model. Any divergence = the corruption, minimized.
 ;;
-;; Run from the project root:  make test   (or)  emacs -Q --batch -l test/agentty-grid-tests.el
+;; Run from the project root:  make test   (or)  emacs -Q --batch -l test/xibe-grid-tests.el
 (let ((root (expand-file-name
              ".." (file-name-directory (or load-file-name buffer-file-name)))))
-  (load (expand-file-name "agentty-grid.el" root) nil t))
-(agentty-grid-available-p)
+  (load (expand-file-name "xibe-grid.el" root) nil t))
+(xibe-grid-available-p)
 (defun enc-u16 (n) (unibyte-string (logand n 255) (ash n -8)))
 (defun enc-u32 (n) (unibyte-string (logand n 255) (logand (ash n -8) 255)
                                    (logand (ash n -16) 255) (logand (ash n -24) 255)))
@@ -57,7 +57,7 @@
   (random (format "seed%d" seed))
   (setq m-hist nil m-live nil)
   (with-temp-buffer
-    (setq-local agentty-grid--term (agentty-grid--new))
+    (setq-local xibe-grid--term (xibe-grid--new))
     (unwind-protect
         (cl-block oracle
       (dotimes (step steps)
@@ -82,7 +82,7 @@
             (let ((n (1+ (random 3))))
               (m-commit n)
               (setq frame (gframe 6 0 n 0 (enc-u16 0))))))
-          (agentty-grid--apply-chunks (list (agentty-grid--feed agentty-grid--term frame)))
+          (xibe-grid--apply-chunks (list (xibe-grid--feed xibe-grid--term frame)))
           (let ((got (buffer-substring-no-properties (point-min) (point-max)))
                 (want (m-expected)))
             (unless (equal got want)
@@ -92,11 +92,11 @@
                              (replace-regexp-in-string "\n" "|" got)))
               (cl-return-from oracle nil)))))
           t)
-      ;; Return the handle to the pool: `agentty-grid--new' allocates from a
+      ;; Return the handle to the pool: `xibe-grid--new' allocates from a
       ;; fixed MAX_TERMS=16 slot table, so leaking one per seed exhausts it
       ;; after 16 seeds and `--new' starts returning nil.
-      (when agentty-grid--term
-        (agentty-grid--free agentty-grid--term)))))
+      (when xibe-grid--term
+        (xibe-grid--free xibe-grid--term)))))
 (let ((fails 0))
   (dotimes (seed 30)
     (unless (run-oracle seed 60) (cl-incf fails)))
@@ -153,10 +153,10 @@
   (random (format "wseed%d" seed))
   (setq mw-hist nil mw-live nil)
   (with-temp-buffer
-    (setq-local agentty-grid--surface 0)
-    (setq-local agentty-grid--home (copy-marker (point-min)))
+    (setq-local xibe-grid--surface 0)
+    (setq-local xibe-grid--home (copy-marker (point-min)))
     (setq-local tab-width 1) (setq-local indent-tabs-mode nil)
-    (setq-local agentty-grid--term (agentty-grid--new))
+    (setq-local xibe-grid--term (xibe-grid--new))
     (unwind-protect
         (cl-block ow
           (dotimes (step steps)
@@ -183,7 +183,7 @@
                (t                       ; CLEAR
                 (setq mw-live nil)
                 (setq frame (gframe 4 40 0 0 (enc-u16 0)))))
-              (agentty-grid--apply-chunks (list (agentty-grid--feed agentty-grid--term frame)))
+              (xibe-grid--apply-chunks (list (xibe-grid--feed xibe-grid--term frame)))
               (let ((got (buffer-substring-no-properties (point-min) (point-max)))
                     (want (mw-expected)))
                 (unless (equal got want)
@@ -193,7 +193,7 @@
                                  (replace-regexp-in-string "\n" "|" got)))
                   (cl-return-from ow nil)))))
           t)
-      (when agentty-grid--term (agentty-grid--free agentty-grid--term)))))
+      (when xibe-grid--term (xibe-grid--free xibe-grid--term)))))
 (let ((fails 0))
   (dotimes (seed 30)
     (unless (run-oracle-wide seed 40) (cl-incf fails)))
@@ -207,10 +207,10 @@
 ;; followed by a real frame in the SAME feed, still renders the second frame.
 (defun framing-regression ()
   (with-temp-buffer
-    (setq-local agentty-grid--surface 0)
-    (setq-local agentty-grid--home (copy-marker (point-min)))
+    (setq-local xibe-grid--surface 0)
+    (setq-local xibe-grid--home (copy-marker (point-min)))
     (setq-local tab-width 1) (setq-local indent-tabs-mode nil)
-    (setq-local agentty-grid--term (agentty-grid--new))
+    (setq-local xibe-grid--term (xibe-grid--new))
     (unwind-protect
         (let* ((u16 (lambda (n) (unibyte-string (logand n 255) (ash n -8))))
                (u32 (lambda (n) (unibyte-string (logand n 255) (logand (ash n -8) 255)
@@ -229,21 +229,21 @@
                              (funcall u16 40) (funcall u16 1) (funcall u16 0)
                              (funcall u16 1) (funcall mkrun 0 0 "AFTER")))))
           ;; feed both in one chunk AND byte-split, both must yield "AFTER"
-          (agentty-grid--apply-chunks (list (agentty-grid--feed agentty-grid--term (concat bad good))))
+          (xibe-grid--apply-chunks (list (xibe-grid--feed xibe-grid--term (concat bad good))))
           (let ((one (buffer-substring-no-properties
-                      (agentty-grid--home-pos) (line-end-position))))
+                      (xibe-grid--home-pos) (line-end-position))))
             (goto-char (point-max))
             (let ((all (concat bad good)) (ok t))
               (dotimes (k (length all))
-                (agentty-grid--apply-chunks
-                 (list (agentty-grid--feed agentty-grid--term (substring all k (1+ k))))))
-              (goto-char (agentty-grid--home-pos))
+                (xibe-grid--apply-chunks
+                 (list (xibe-grid--feed xibe-grid--term (substring all k (1+ k))))))
+              (goto-char (xibe-grid--home-pos))
               (let ((split (buffer-substring-no-properties (point) (line-end-position))))
                 (setq ok (and (string= one "AFTER") (string= split "AFTER")))
                 (unless ok
                   (princ (format "FRAMING MISMATCH one=%S split=%S\n" one split)))
                 ok))))
-      (when agentty-grid--term (agentty-grid--free agentty-grid--term)))))
+      (when xibe-grid--term (xibe-grid--free xibe-grid--term)))))
 (princ (format "framing-regression: %s\n"
                (if (framing-regression) "ok" "FAILED")))
 
@@ -254,10 +254,10 @@
 ;; CJK+emoji line one BYTE at a time and demand it reassembles intact.
 (defun utf8-split-regression ()
   (with-temp-buffer
-    (setq-local agentty-grid--surface 0)
-    (setq-local agentty-grid--home (copy-marker (point-min)))
+    (setq-local xibe-grid--surface 0)
+    (setq-local xibe-grid--home (copy-marker (point-min)))
     (setq-local tab-width 1) (setq-local indent-tabs-mode nil)
-    (setq-local agentty-grid--term (agentty-grid--new))
+    (setq-local xibe-grid--term (xibe-grid--new))
     (unwind-protect
         (let* ((u16 (lambda (n) (unibyte-string (logand n 255) (ash n -8))))
                (u32 (lambda (n) (unibyte-string (logand n 255) (logand (ash n -8) 255)
@@ -273,14 +273,14 @@
                (ok t))
           (condition-case _
               (dotimes (k (length frame))
-                (agentty-grid--apply-chunks
-                 (list (agentty-grid--feed agentty-grid--term (substring frame k (1+ k))))))
+                (xibe-grid--apply-chunks
+                 (list (xibe-grid--feed xibe-grid--term (substring frame k (1+ k))))))
             (error (setq ok nil)))
-          (goto-char (agentty-grid--home-pos))
+          (goto-char (xibe-grid--home-pos))
           (let ((got (buffer-substring-no-properties (point) (line-end-position))))
             (unless (string= got want)
               (setq ok nil) (princ (format "UTF8-SPLIT got %S want %S\n" got want)))
             ok))
-      (when agentty-grid--term (agentty-grid--free agentty-grid--term)))))
+      (when xibe-grid--term (xibe-grid--free xibe-grid--term)))))
 (princ (format "utf8-split-regression: %s\n"
                (if (utf8-split-regression) "ok" "FAILED")))

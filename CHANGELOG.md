@@ -1,10 +1,31 @@
 # Changelog
 
-All notable changes to agentty-mode are documented here.  The format
-follows [Keep a Changelog](https://keepachangelog.com/) and the project
-adheres to [Semantic Versioning](https://semver.org/).
+All notable changes to xibe-mode (formerly agentty-mode) are documented
+here.  The format follows [Keep a Changelog](https://keepachangelog.com/)
+and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0]
+
+### Renamed
+- Renamed to xibe-mode (agentty is now xibe); `agentty` names remain as
+  obsolete aliases.  Files are now `xibe*.el`, every `agentty-` symbol is
+  `xibe-`, the feature is `xibe`, and the project lives at
+  <https://github.com/xibe-ai/xibe-mode>.
+- `agentty-install-agentty` is now `xibe-install-binary`.
+- The managed binary is fetched from `xibe-ai/xibe` releases into
+  `~/.emacs.d/xibe/bin/`.
+
+### Compatibility
+- New `agentty.el` shim: `(require 'agentty)`, `(use-package agentty ...)`,
+  `M-x agentty` and `(agentty-mode 1)` keep working; public commands, user
+  options, faces and `agentty-mode-map` are obsolete aliases of the
+  `xibe-` names.
+- Binary lookup falls back to `agentty` on `PATH` and to a binary already
+  installed by agentty-mode under `~/.emacs.d/agentty/bin/`; the installer
+  falls back to `agentty-*` release assets for pre-rename versions.
+- The agent is launched with `XIBE_HOST=emacs` plus the legacy
+  `AGENTTY_HOST=emacs`, and follow-along accepts both the `xibe;` and the
+  legacy `agentty;` OSC 5379 payload tag.
 
 ### Changed
 - Reorganized the repository into a conventional Emacs Lisp layout:

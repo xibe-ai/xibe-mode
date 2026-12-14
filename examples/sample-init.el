@@ -1,4 +1,4 @@
-;;; init.el --- minimal agentty-mode bootstrap  -*- lexical-binding: t; -*-
+;;; init.el --- minimal xibe-mode bootstrap  -*- lexical-binding: t; -*-
 
 ;; No splash / scratch message fighting the layout on startup.
 (setq inhibit-startup-screen t
@@ -13,11 +13,11 @@
       window-resize-pixelwise t)
 (setq-default line-spacing nil)
 
-;; agentty-mode: a clean, Zed-like IDE powered by agentty.  It has no external
+;; xibe-mode: a clean, Zed-like IDE powered by xibe.  It has no external
 ;; package dependencies -- the Agent dock renders natively, so no melpa/vterm
 ;; bootstrap is needed here.
-(add-to-list 'load-path (expand-file-name "agentty-mode" user-emacs-directory))
-(require 'agentty)
+(add-to-list 'load-path (expand-file-name "xibe-mode" user-emacs-directory))
+(require 'xibe)
 
 ;; Fleury theme (warm bronze/amber, by Ayush Bhat) -- 1ay1/fleury-emacs-theme.
 (add-to-list 'custom-theme-load-path
@@ -29,9 +29,9 @@
 ;; buffers are in place.
 (add-hook 'emacs-startup-hook
           (lambda ()
-            (agentty-mode 1)
+            (xibe-mode 1)
             ;; Keep point in the Explorer (file tree) on startup.
-            (when-let ((w (agentty-layout-window 'explorer)))
+            (when-let ((w (xibe-layout-window 'explorer)))
               (select-window w))))
 
 ;;; init.el ends here

@@ -1,8 +1,8 @@
-/* agentty-grid.c — decode agentty's BINARY GRID frames into buffer ops.
+/* xibe-grid.c — decode xibe's BINARY GRID frames into buffer ops.
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * With AGENTTY_HOST=emacs (and grid mode on), agentty emits maya's grid
+ * With XIBE_HOST=emacs (and grid mode on), xibe emits maya's grid
  * protocol instead of ANSI: structured cell diffs wrapped in APC frames
  *
  *     ESC _ G <binary> ESC \
@@ -18,7 +18,7 @@
  * of that line.  The buffer grows as `rows' grows and Emacs shows the tail —
  * exactly like ansi-term's scrollback, but fed by clean structured diffs.
  *
- * agentty-grid--feed(H, bytes) returns a vector of OPS the host replays:
+ * xibe-grid--feed(H, bytes) returns a vector of OPS the host replays:
  *
  *     ["resize" ROWS COLS]            the surface is now ROWS x COLS
  *     ["clear"]                       wipe the surface
@@ -252,13 +252,13 @@ static void push_follow(Term *t, const unsigned char *p, size_t len) {
 }
 
 /* Single left-to-right pass over the accumulator that recognises BOTH kinds of
- * out-of-band sequence agentty interleaves in the pty stream:
+ * out-of-band sequence xibe interleaves in the pty stream:
  *
  *   APC grid frame   ESC _ G <binary> ESC \        -> apply_frame -> ops
  *   follow OSC 5379   ESC ] 5379 ; <json> (BEL|ST)  -> push_follow -> op
  *
  * Doing the OSC scan HERE means the whole chunk is walked once, in C, instead
- * of a second linear pass in Elisp (the old agentty-grid--maybe-follow).  A
+ * of a second linear pass in Elisp (the old xibe-grid--maybe-follow).  A
  * sequence whose terminator has not arrived yet is left unconsumed and picked
  * up when the next chunk extends the accumulator. */
 static const unsigned char OSC5379[] = { 0x1b, ']', '5','3','7','9', ';' };
@@ -361,7 +361,7 @@ static emacs_value F_free(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     return e->intern(e, "t");
 }
 
-/* (agentty-grid--feed H STRING) -> vector of ops (see file header). */
+/* (xibe-grid--feed H STRING) -> vector of ops (see file header). */
 static emacs_value F_feed(emacs_env *e, ptrdiff_t n, emacs_value *a, void *d) {
     (void)n; (void)d;
     Term *t = term_of(e, a[0]);
@@ -402,11 +402,11 @@ int emacs_module_init(struct emacs_runtime *rt) {
     emacs_env *e = rt->get_environment(rt);
     Qnil = e->make_global_ref(e, e->intern(e, "nil"));
 
-    bind(e, "agentty-grid--new",  0, 0, F_new,  "Create a grid decoder; returns a handle.");
-    bind(e, "agentty-grid--free", 1, 1, F_free, "Destroy a decoder (H).");
-    bind(e, "agentty-grid--feed", 2, 2, F_feed, "Feed bytes (H STRING) -> vector of buffer ops.");
+    bind(e, "xibe-grid--new",  0, 0, F_new,  "Create a grid decoder; returns a handle.");
+    bind(e, "xibe-grid--free", 1, 1, F_free, "Destroy a decoder (H).");
+    bind(e, "xibe-grid--feed", 2, 2, F_feed, "Feed bytes (H STRING) -> vector of buffer ops.");
 
-    emacs_value feat = e->intern(e, "agentty-grid-module");
+    emacs_value feat = e->intern(e, "xibe-grid-module");
     e->funcall(e, e->intern(e, "provide"), 1, &feat);
     return 0;
 }

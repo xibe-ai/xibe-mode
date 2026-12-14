@@ -1,24 +1,24 @@
-;;; agentty-colors.el --- A big palette of agentty color themes + switcher  -*- lexical-binding: t; -*-
+;;; xibe-colors.el --- A big palette of xibe color themes + switcher  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
-;; A curated set of cohesive COLOR themes for the whole agentty UI, plus a
+;; A curated set of cohesive COLOR themes for the whole xibe UI, plus a
 ;; picker and cycle keys.  Each theme is a compact plist of ~12 colors; one
-;; function (`agentty-colors-apply') paints every surface agentty cares about
+;; function (`xibe-colors-apply') paints every surface xibe cares about
 ;; from that plist: the editor default, region, current-line, gutter/line
 ;; numbers, fringe, modeline, cursor, the Zed tab faces, the Explorer, and
 ;; syntax (font-lock) so code reads coherently on any palette.
 ;;
 ;; It does NOT touch the user's global custom theme machinery — it only sets
-;; agentty's own faces + `default', and remembers the pre-agentty values so
-;; `agentty-colors-restore' puts everything back.
+;; xibe's own faces + `default', and remembers the pre-xibe values so
+;; `xibe-colors-restore' puts everything back.
 ;;
-;;   M-x agentty-theme-pick        choose from the list (completing-read)
+;;   M-x xibe-theme-pick        choose from the list (completing-read)
 ;;   C-c a T                       pick
 ;;   C-c a ]                       next theme
 ;;   C-c a [                       previous theme
 ;;
-;; Set a default with `(setq agentty-color-theme 'tokyo-night)' before the mode
+;; Set a default with `(setq xibe-color-theme 'tokyo-night)' before the mode
 ;; turns on, or just cycle in-session.
 
 ;;; Code:
@@ -29,9 +29,9 @@
 (require 'paren nil t)
 (require 'display-line-numbers nil t)
 
-(defgroup agentty-colors nil
-  "Color themes for agentty-mode."
-  :group 'agentty :prefix "agentty-color")
+(defgroup xibe-colors nil
+  "Color themes for xibe-mode."
+  :group 'xibe :prefix "xibe-color")
 
 ;;;; palette --------------------------------------------------------------------
 ;; Each theme plist keys (all "#rrggbb"):
@@ -43,7 +43,7 @@
 ;;   :warn :err :ok                      status hues
 ;;   :light   non-nil => light background (affects contrast math)
 
-(defconst agentty-colors-themes
+(defconst xibe-colors-themes
   '(;; ── dark ────────────────────────────────────────────────────────────────
     (tokyo-night
      :name "Tokyo Night" :bg "#1a1b26" :bg-alt "#16161e" :fg "#c0caf5"
@@ -201,10 +201,10 @@
      :fg-dim "#9893a5" :sel "#dfdad9" :line "#f2e9e1" :accent "#907aa9"
      :kw "#286983" :str "#ea9d34" :fn "#d7827e" :num "#b4637a" :type "#56949f"
      :const "#b4637a" :warn "#ea9d34" :err "#b4637a" :ok "#56949f"))
-  "The agentty color-theme palette.  Alist of (SYMBOL . plist).")
+  "The xibe color-theme palette.  Alist of (SYMBOL . plist).")
 
-(defcustom agentty-color-theme 'tokyo-night
-  "The active agentty color theme (a symbol keying `agentty-colors-themes').
+(defcustom xibe-color-theme 'tokyo-night
+  "The active xibe color theme (a symbol keying `xibe-colors-themes').
 nil means don't apply any color theme (inherit the user's palette)."
   :type (cons 'choice
               (cons '(const :tag "None (inherit)" nil)
@@ -212,30 +212,30 @@ nil means don't apply any color theme (inherit the user's palette)."
                               (list 'const :tag (or (plist-get (cdr e) :name)
                                                     (symbol-name (car e)))
                                     (car e)))
-                            agentty-colors-themes)))
-  :group 'agentty-colors)
+                            xibe-colors-themes)))
+  :group 'xibe-colors)
 
-(defcustom agentty-colors-theme-agentty-pane t
-  "When non-nil, also tint the agentty grid pane's default face to the theme.
-The agentty TUI paints its own colors, but its EMPTY cells / background use
+(defcustom xibe-colors-theme-xibe-pane t
+  "When non-nil, also tint the xibe grid pane's default face to the theme.
+The xibe TUI paints its own colors, but its EMPTY cells / background use
 the buffer `default', so tinting keeps the dock consistent with the theme."
-  :type 'boolean :group 'agentty-colors)
+  :type 'boolean :group 'xibe-colors)
 
 ;;;; apply ----------------------------------------------------------------------
 
-(defvar agentty-colors--saved nil
+(defvar xibe-colors--saved nil
   "Alist of (FACE . SPEC-PLIST) captured before the first apply, for restore.")
 
-(defun agentty-colors--get (sym)
+(defun xibe-colors--get (sym)
   "Return the plist for theme SYM, or nil."
-  (cdr (assq sym agentty-colors-themes)))
+  (cdr (assq sym xibe-colors-themes)))
 
-(defun agentty-colors--capture (faces)
+(defun xibe-colors--capture (faces)
   "Snapshot the :foreground/:background of FACES once, for restore.
 Faces not yet defined (their library unloaded) are skipped; `--set' likewise
 no-ops on them, so apply/restore stay balanced."
-  (unless agentty-colors--saved
-    (setq agentty-colors--saved
+  (unless xibe-colors--saved
+    (setq xibe-colors--saved
           (cons (cons 'default--height (face-attribute 'default :height nil t))
                 (delq nil
                       (mapcar
@@ -245,12 +245,12 @@ no-ops on them, so apply/restore stay balanced."
                                          :background (face-attribute f :background nil t)))))
                        faces))))))
 
-(defun agentty-colors--set (face &rest props)
+(defun xibe-colors--set (face &rest props)
   "Set FACE attributes PROPS, ignoring errors if FACE is absent."
   (when (facep face)
     (apply #'set-face-attribute face nil props)))
 
-(defconst agentty-colors--managed-faces
+(defconst xibe-colors--managed-faces
   '(default region hl-line fringe line-number line-number-current-line
     cursor mode-line mode-line-inactive mode-line-buffer-id
     tab-line tab-line-tab tab-line-tab-current tab-line-tab-inactive
@@ -261,21 +261,21 @@ no-ops on them, so apply/restore stay balanced."
     font-lock-variable-name-face font-lock-type-face font-lock-constant-face
     font-lock-builtin-face font-lock-number-face font-lock-doc-face
     font-lock-preprocessor-face font-lock-warning-face
-    agentty-explorer-dir agentty-explorer-file)
-  "Faces `agentty-colors-apply' repaints (and captures for restore).")
+    xibe-explorer-dir xibe-explorer-file)
+  "Faces `xibe-colors-apply' repaints (and captures for restore).")
 
-(defun agentty-colors-apply (&optional sym)
-  "Paint the whole agentty UI with color theme SYM (default `agentty-color-theme').
+(defun xibe-colors-apply (&optional sym)
+  "Paint the whole xibe UI with color theme SYM (default `xibe-color-theme').
 Sets `default' and every surface face from the theme plist so the editor,
 gutter, modeline, tabs, Explorer, and syntax read coherently.  Idempotent;
 call again to switch themes.  With SYM nil / \\='none, restores."
   (interactive)
-  (let* ((sym (or sym agentty-color-theme))
-         (th  (and sym (agentty-colors--get sym))))
+  (let* ((sym (or sym xibe-color-theme))
+         (th  (and sym (xibe-colors--get sym))))
     (if (not th)
-        (agentty-colors-restore)
-      (agentty-colors--capture agentty-colors--managed-faces)
-      (setq agentty-color-theme sym)
+        (xibe-colors-restore)
+      (xibe-colors--capture xibe-colors--managed-faces)
+      (setq xibe-color-theme sym)
       (cl-flet ((c (k &optional fallback) (or (plist-get th k) fallback)))
       (let* ((bg (c :bg)) (fg (c :fg)) (bg-alt (c :bg-alt))
              (dim (c :fg-dim)) (sel (c :sel)) (line (c :line))
@@ -284,68 +284,68 @@ call again to switch themes.  With SYM nil / \\='none, restores."
              (num (c :num accent)) (type (c :type)) (const (c :const num))
              (warn (c :warn)) (err (c :err)) (ok (c :ok str)))
         ;; core surfaces
-        (agentty-colors--set 'default :background bg :foreground fg)
-        (agentty-colors--set 'region :background sel :foreground 'unspecified :extend t)
-        (agentty-colors--set 'hl-line :background line :extend t)
-        (agentty-colors--set 'fringe :background bg :foreground dim)
-        (agentty-colors--set 'cursor :background accent)
-        (agentty-colors--set 'vertical-border :foreground bg-alt)
-        (agentty-colors--set 'window-divider :foreground bg-alt)
+        (xibe-colors--set 'default :background bg :foreground fg)
+        (xibe-colors--set 'region :background sel :foreground 'unspecified :extend t)
+        (xibe-colors--set 'hl-line :background line :extend t)
+        (xibe-colors--set 'fringe :background bg :foreground dim)
+        (xibe-colors--set 'cursor :background accent)
+        (xibe-colors--set 'vertical-border :foreground bg-alt)
+        (xibe-colors--set 'window-divider :foreground bg-alt)
         ;; gutter / line numbers
-        (agentty-colors--set 'line-number :background bg :foreground dim)
-        (agentty-colors--set 'line-number-current-line :background line
+        (xibe-colors--set 'line-number :background bg :foreground dim)
+        (xibe-colors--set 'line-number-current-line :background line
                              :foreground accent :weight 'semibold)
         ;; modeline
-        (agentty-colors--set 'mode-line :background bg-alt :foreground fg :box nil)
-        (agentty-colors--set 'mode-line-inactive :background bg-alt
+        (xibe-colors--set 'mode-line :background bg-alt :foreground fg :box nil)
+        (xibe-colors--set 'mode-line-inactive :background bg-alt
                              :foreground dim :box nil)
-        (agentty-colors--set 'mode-line-buffer-id :foreground accent :weight 'semibold)
+        (xibe-colors--set 'mode-line-buffer-id :foreground accent :weight 'semibold)
         ;; tabs (Zed look): active merges with editor bg, rest recede
-        (agentty-colors--set 'tab-line :background bg-alt :foreground dim :box nil)
-        (agentty-colors--set 'tab-line-tab :background bg-alt :foreground dim
+        (xibe-colors--set 'tab-line :background bg-alt :foreground dim :box nil)
+        (xibe-colors--set 'tab-line-tab :background bg-alt :foreground dim
                              :box `(:line-width (6 . 3) :color ,bg-alt))
-        (agentty-colors--set 'tab-line-tab-current :background bg :foreground fg
+        (xibe-colors--set 'tab-line-tab-current :background bg :foreground fg
                              :weight 'semibold
                              :box `(:line-width (6 . 3) :color ,bg))
-        (agentty-colors--set 'tab-line-tab-inactive :background bg-alt :foreground dim)
-        (agentty-colors--set 'tab-line-highlight :background sel :foreground fg :box nil)
+        (xibe-colors--set 'tab-line-tab-inactive :background bg-alt :foreground dim)
+        (xibe-colors--set 'tab-line-highlight :background sel :foreground fg :box nil)
         ;; misc chrome
-        (agentty-colors--set 'minibuffer-prompt :foreground accent :weight 'semibold)
-        (agentty-colors--set 'link :foreground accent :underline t)
-        (agentty-colors--set 'success :foreground ok :weight 'normal)
-        (agentty-colors--set 'isearch :background accent :foreground bg)
-        (agentty-colors--set 'lazy-highlight :background sel :foreground fg)
-        (agentty-colors--set 'show-paren-match :background accent :foreground bg
+        (xibe-colors--set 'minibuffer-prompt :foreground accent :weight 'semibold)
+        (xibe-colors--set 'link :foreground accent :underline t)
+        (xibe-colors--set 'success :foreground ok :weight 'normal)
+        (xibe-colors--set 'isearch :background accent :foreground bg)
+        (xibe-colors--set 'lazy-highlight :background sel :foreground fg)
+        (xibe-colors--set 'show-paren-match :background accent :foreground bg
                              :weight 'bold)
-        (agentty-colors--set 'show-paren-mismatch :background err :foreground bg)
+        (xibe-colors--set 'show-paren-mismatch :background err :foreground bg)
         ;; Explorer
-        (agentty-colors--set 'agentty-explorer-dir :foreground accent :weight 'semibold)
-        (agentty-colors--set 'agentty-explorer-file :foreground fg)
+        (xibe-colors--set 'xibe-explorer-dir :foreground accent :weight 'semibold)
+        (xibe-colors--set 'xibe-explorer-file :foreground fg)
         ;; syntax
-        (agentty-colors--set 'font-lock-keyword-face :foreground kw :weight 'normal)
-        (agentty-colors--set 'font-lock-string-face :foreground str)
-        (agentty-colors--set 'font-lock-comment-face :foreground dim :slant 'italic)
-        (agentty-colors--set 'font-lock-comment-delimiter-face :foreground dim)
-        (agentty-colors--set 'font-lock-doc-face :foreground dim :slant 'italic)
-        (agentty-colors--set 'font-lock-function-name-face :foreground fn)
-        (agentty-colors--set 'font-lock-variable-name-face :foreground fg)
-        (agentty-colors--set 'font-lock-type-face :foreground (or type accent))
-        (agentty-colors--set 'font-lock-constant-face :foreground const)
-        (agentty-colors--set 'font-lock-builtin-face :foreground (or type accent))
-        (agentty-colors--set 'font-lock-number-face :foreground num)
-        (agentty-colors--set 'font-lock-preprocessor-face :foreground kw)
-        (agentty-colors--set 'font-lock-warning-face :foreground warn :weight 'bold)
+        (xibe-colors--set 'font-lock-keyword-face :foreground kw :weight 'normal)
+        (xibe-colors--set 'font-lock-string-face :foreground str)
+        (xibe-colors--set 'font-lock-comment-face :foreground dim :slant 'italic)
+        (xibe-colors--set 'font-lock-comment-delimiter-face :foreground dim)
+        (xibe-colors--set 'font-lock-doc-face :foreground dim :slant 'italic)
+        (xibe-colors--set 'font-lock-function-name-face :foreground fn)
+        (xibe-colors--set 'font-lock-variable-name-face :foreground fg)
+        (xibe-colors--set 'font-lock-type-face :foreground (or type accent))
+        (xibe-colors--set 'font-lock-constant-face :foreground const)
+        (xibe-colors--set 'font-lock-builtin-face :foreground (or type accent))
+        (xibe-colors--set 'font-lock-number-face :foreground num)
+        (xibe-colors--set 'font-lock-preprocessor-face :foreground kw)
+        (xibe-colors--set 'font-lock-warning-face :foreground warn :weight 'bold)
         ;; tell Emacs the frame's brightness so built-ins pick sane defaults
         (set-frame-parameter nil 'background-mode (if (c :light) 'light 'dark))))
       (when (called-interactively-p 'any)
-        (message "agentty theme: %s" (or (plist-get th :name) sym))))
+        (message "xibe theme: %s" (or (plist-get th :name) sym))))
     sym))
 
-(defun agentty-colors-restore ()
-  "Restore the faces `agentty-colors-apply' changed to their pre-agentty values."
+(defun xibe-colors-restore ()
+  "Restore the faces `xibe-colors-apply' changed to their pre-xibe values."
   (interactive)
-  (when agentty-colors--saved
-    (dolist (entry agentty-colors--saved)
+  (when xibe-colors--saved
+    (dolist (entry xibe-colors--saved)
       (pcase entry
         (`(default--height . ,h)
          (when (integerp h) (set-face-attribute 'default nil :height h)))
@@ -354,57 +354,57 @@ call again to switch themes.  With SYM nil / \\='none, restores."
            (set-face-attribute face nil
                                :foreground (or (plist-get spec :foreground) 'unspecified)
                                :background (or (plist-get spec :background) 'unspecified))))))
-    (setq agentty-colors--saved nil)))
+    (setq xibe-colors--saved nil)))
 
 ;;;; switching ------------------------------------------------------------------
 
-(defun agentty-colors--names ()
+(defun xibe-colors--names ()
   "Alist of (DISPLAY-NAME . SYMBOL) for completion."
   (mapcar (lambda (e)
             (cons (or (plist-get (cdr e) :name) (symbol-name (car e))) (car e)))
-          agentty-colors-themes))
+          xibe-colors-themes))
 
 ;;;###autoload
-(defun agentty-theme-pick (&optional name)
-  "Pick an agentty color theme by NAME (completing-read) and apply it live."
+(defun xibe-theme-pick (&optional name)
+  "Pick an xibe color theme by NAME (completing-read) and apply it live."
   (interactive)
-  (let* ((alist (agentty-colors--names))
+  (let* ((alist (xibe-colors--names))
          (name (or name (completing-read
-                         "agentty theme: " (mapcar #'car alist) nil t)))
+                         "xibe theme: " (mapcar #'car alist) nil t)))
          (sym  (cdr (assoc name alist))))
     (when sym
-      (agentty-colors-apply sym)
-      (message "agentty theme: %s" name))))
+      (xibe-colors-apply sym)
+      (message "xibe theme: %s" name))))
 
-(defun agentty-colors--cycle (step)
+(defun xibe-colors--cycle (step)
   "Switch to the theme STEP positions from the current one (wraps)."
-  (let* ((syms (mapcar #'car agentty-colors-themes))
+  (let* ((syms (mapcar #'car xibe-colors-themes))
          (n    (length syms))
-         (cur  (or (cl-position agentty-color-theme syms) 0))
+         (cur  (or (cl-position xibe-color-theme syms) 0))
          (next (nth (mod (+ cur step) n) syms)))
-    (agentty-colors-apply next)
-    (message "agentty theme: %s (%d/%d)"
-             (or (plist-get (agentty-colors--get next) :name) next)
+    (xibe-colors-apply next)
+    (message "xibe theme: %s (%d/%d)"
+             (or (plist-get (xibe-colors--get next) :name) next)
              (1+ (mod (+ cur step) n)) n)))
 
 ;;;###autoload
-(defun agentty-theme-next ()
-  "Cycle to the next agentty color theme."
-  (interactive) (agentty-colors--cycle 1))
+(defun xibe-theme-next ()
+  "Cycle to the next xibe color theme."
+  (interactive) (xibe-colors--cycle 1))
 
 ;;;###autoload
-(defun agentty-theme-previous ()
-  "Cycle to the previous agentty color theme."
-  (interactive) (agentty-colors--cycle -1))
+(defun xibe-theme-previous ()
+  "Cycle to the previous xibe color theme."
+  (interactive) (xibe-colors--cycle -1))
 
 ;;;###autoload
-(defun agentty-theme-random ()
-  "Jump to a random agentty color theme."
+(defun xibe-theme-random ()
+  "Jump to a random xibe color theme."
   (interactive)
-  (let* ((syms (mapcar #'car agentty-colors-themes))
+  (let* ((syms (mapcar #'car xibe-colors-themes))
          (pick (nth (random (length syms)) syms)))
-    (agentty-colors-apply pick)
-    (message "agentty theme: %s" (or (plist-get (agentty-colors--get pick) :name) pick))))
+    (xibe-colors-apply pick)
+    (message "xibe theme: %s" (or (plist-get (xibe-colors--get pick) :name) pick))))
 
-(provide 'agentty-colors)
-;;; agentty-colors.el ends here
+(provide 'xibe-colors)
+;;; xibe-colors.el ends here

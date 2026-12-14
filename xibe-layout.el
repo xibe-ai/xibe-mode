@@ -1,4 +1,4 @@
-;;; agentty-layout.el --- The 3-dock side-window engine  -*- lexical-binding: t; -*-
+;;; xibe-layout.el --- The 3-dock side-window engine  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: Apache-2.0
 
 ;;; Commentary:
@@ -8,40 +8,40 @@
 
 ;;; Code:
 
-(defcustom agentty-explorer-width 30
-  "Width, in columns, of the Explorer dock." :type 'integer :group 'agentty)
-(defcustom agentty-width 74
-  "Width, in columns, of the Agent dock." :type 'integer :group 'agentty)
-(defcustom agentty-explorer-side 'left
+(defcustom xibe-explorer-width 30
+  "Width, in columns, of the Explorer dock." :type 'integer :group 'xibe)
+(defcustom xibe-width 74
+  "Width, in columns, of the Agent dock." :type 'integer :group 'xibe)
+(defcustom xibe-explorer-side 'left
   "Side for the Explorer dock." :type '(choice (const left) (const right))
-  :group 'agentty)
-(defcustom agentty-side 'right
+  :group 'xibe)
+(defcustom xibe-side 'right
   "Side for the Agent dock." :type '(choice (const left) (const right))
-  :group 'agentty)
+  :group 'xibe)
 
-(defun agentty-layout--params (dock)
+(defun xibe-layout--params (dock)
   "Return (SIDE . WIDTH) for DOCK (\\='explorer or \\='agent)."
   (pcase dock
-    ('explorer (cons agentty-explorer-side agentty-explorer-width))
-    ('agent    (cons agentty-side    agentty-width))
+    ('explorer (cons xibe-explorer-side xibe-explorer-width))
+    ('agent    (cons xibe-side    xibe-width))
     (_ (error "Unknown dock: %s" dock))))
 
-(defun agentty-layout-window (dock)
+(defun xibe-layout-window (dock)
   "Return the live window currently showing DOCK, or nil."
   (let ((slot (if (eq dock 'explorer) -1 1)))
     (catch 'hit
       (walk-windows
        (lambda (w)
          (when (and (eq (window-parameter w 'window-side)
-                        (car (agentty-layout--params dock)))
+                        (car (xibe-layout--params dock)))
                     (eql (window-parameter w 'window-slot) slot))
            (throw 'hit w)))
        nil t)
       nil)))
 
-(defun agentty-layout-show (dock buffer &optional select)
+(defun xibe-layout-show (dock buffer &optional select)
   "Dock BUFFER as DOCK.  When SELECT, move point into it.  Returns the window."
-  (let* ((p (agentty-layout--params dock))
+  (let* ((p (xibe-layout--params dock))
          (side (car p)) (width (cdr p))
          (slot (if (eq dock 'explorer) -1 1))
          (win (display-buffer-in-side-window
@@ -62,20 +62,20 @@
     (when (and win select) (select-window win))
     win))
 
-(defun agentty-layout-hide (dock)
+(defun xibe-layout-hide (dock)
   "Hide DOCK if visible."
-  (when-let ((w (agentty-layout-window dock)))
+  (when-let ((w (xibe-layout-window dock)))
     (delete-window w)))
 
-(defun agentty-layout-visible-p (dock)
+(defun xibe-layout-visible-p (dock)
   "Non-nil when DOCK is currently shown."
-  (and (agentty-layout-window dock) t))
+  (and (xibe-layout-window dock) t))
 
-(defun agentty-layout-toggle (dock ensure-fn)
+(defun xibe-layout-toggle (dock ensure-fn)
   "Toggle DOCK: hide if visible, else call ENSURE-FN to build+show it."
-  (if (agentty-layout-visible-p dock)
-      (agentty-layout-hide dock)
+  (if (xibe-layout-visible-p dock)
+      (xibe-layout-hide dock)
     (funcall ensure-fn)))
 
-(provide 'agentty-layout)
-;;; agentty-layout.el ends here
+(provide 'xibe-layout)
+;;; xibe-layout.el ends here
